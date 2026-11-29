@@ -372,3 +372,22 @@ test('a change to the PR: several threads and instructions in one batch, checked
   await assert.rejects(change.push(id, { urlFor: () => up }), /already pushed/);
   assert.ok(ci.updatedByMe('o/r', 8, head, c.sha), 'my commits are not new work by the author');
 });
+
+test('snooze until activity: parked until new commits or someone else comments; others\' open threads counted', async () => {
+  setGh((g) => { g.prs[9] = { number: 9, title: '[fix][broker] Quiet one', author: 'author9', association: 'CONTRIBUTOR', head: '9'.repeat(40), updatedAt: '2026-11-20T00:00:00Z', diff: diff1,
+    threads: [{ id: 'T91', path: 'a.txt', comments: [{ id: 911, author: 'me', body: 'mine' }] }, { id: 'T92', path: 'a.txt', isResolved: true, comments: [{ id: 921, author: 'other', body: 'theirs' }] }] }; });
+  await triage.track('o/r', 9);
+  assert.equal(db.pr('o/r', 9).analysis.othersOpenThreads, 0);   // only my own thread is open
+  const lane0 = db.item('o/r', 9).lane;
+  db.run('UPDATE items SET hold = ?, hold_until = NULL, hold_mark = ? WHERE repo = ? AND number = ?', 'snoozed', db.S({ head: '9'.repeat(40), at: '2026-11-21T00:00:00Z', since: '2026-11-21T00:00:00Z' }), 'o/r', 9);
+  assert.equal(triage.refreshItem('o/r', 9).lane, 'parked');
+  // My own comment and bots do not wake it.
+  setGh((g) => { g.prs[9].comments = [{ author: 'me', at: '2026-11-22T00:00:00Z' }, { author: 'github-actions', at: '2026-11-22T00:00:00Z' }]; g.prs[9].updatedAt = '2026-11-22T00:00:00Z'; });
+  await triage.track('o/r', 9);
+  assert.equal(db.item('o/r', 9).lane, 'parked');
+  setGh((g) => { g.prs[9].comments.push({ author: 'author9', at: '2026-11-23T00:00:00Z' }); g.prs[9].updatedAt = '2026-11-23T00:00:00Z'; });
+  await triage.track('o/r', 9);
+  const it = db.item('o/r', 9);
+  assert.equal(it.hold, null); assert.equal(it.lane, lane0);
+  assert.ok(db.all('SELECT message FROM events WHERE number = 9').some((e) => /snooze ended: comment by author9/.test(e.message)));
+});

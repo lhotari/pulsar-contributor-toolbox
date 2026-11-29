@@ -62,7 +62,8 @@ CREATE TABLE IF NOT EXISTS items (
   gate_by TEXT,                        -- scan | model | user
   gate_note TEXT,
   hold TEXT,                           -- NULL | parked | ignored | snoozed  (human)
-  hold_until TEXT,
+  hold_until TEXT,                     -- snoozed: until this time; NULL with hold_mark: until new activity
+  hold_mark TEXT,                      -- JSON {head, at}: the PR's activity when snoozed until activity
   hold_note TEXT,
   wanted INTEGER NOT NULL DEFAULT 0,   -- the human asked for a review (queues one when idle)
   note TEXT,                           -- private note, never posted
@@ -180,6 +181,9 @@ export function open() {
   handle = new DatabaseSync(DB_PATH);
   handle.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
   handle.exec(SCHEMA);
+  // Columns added after the first release (CREATE TABLE IF NOT EXISTS does not add them to an existing table).
+  const has = (t, c) => handle.prepare(`PRAGMA table_info(${t})`).all().some((x) => x.name === c);
+  if (!has('items', 'hold_mark')) handle.exec('ALTER TABLE items ADD COLUMN hold_mark TEXT');
   return handle;
 }
 

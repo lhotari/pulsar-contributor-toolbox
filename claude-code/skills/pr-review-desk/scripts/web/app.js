@@ -118,7 +118,7 @@ const LANE_INTRO = {
   waiting: 'You reviewed these and nothing has happened since.',
   approved: 'You approved these and the head has not moved.',
   security: 'Red-flagged by the security scan or a reviewer. Nothing from these PRs runs on this machine. Read the evidence and decide.',
-  parked: 'Parked, snoozed or ignored by you, or by an ignore rule.',
+  parked: 'Parked, snoozed or ignored by you, or by an ignore rule. "Snooze" lasts until there is new activity (new commits, or a comment, reply or review by someone else); a timed snooze until its time.',
   done: 'Closed or merged.',
 };
 
@@ -234,6 +234,9 @@ async function showBoard() {
     filters.append(h('span', { class: 'bulk' }, h('button', { class: 'small primary', onclick: () => bulkReReview(Number(n.value)) }, 'Re-review top'), n));
   }
   if (S.lane === 'approved') {
+    const tok = 'is:others-resolved'; const on = S.filter.split(/\s+/).includes(tok);
+    filters.append(h('button', { class: `small ${on ? 'primary' : 'ghost'}`, title: 'Only PRs where every thread started by someone else is resolved: what is left open, if anything, is your own threads',
+      onclick: () => setFilter(on ? S.filter.split(/\s+/).filter((w) => w && w !== tok).join(' ') : `${S.filter} ${tok}`.trim()) }, 'Others\' threads resolved'));
     const n = h('select', { class: 'small', title: 'How many of the PRs shown (in the current order) with open threads to queue' },
       ...[3, 5, 10, 20].map((v) => h('option', { value: v, selected: v === 5 ? true : null }, String(v))));
     filters.append(h('span', { class: 'bulk' }, h('button', { class: 'small primary', title: 'Claude checks every open thread of approved PRs that cannot merge because of them, and proposes resolve / nudge / follow-up issue for each; nothing posts until you apply it', onclick: () => bulkSettle(Number(n.value)) }, 'Settle threads top'), n));
@@ -284,7 +287,7 @@ function rowActions(it) {
       : run('Queued', () => action('settle-threads', { repo: it.repo, number: it.number })).then(refresh))));
   }
   if (['backlog', 'follow-up', 'waiting', 'approved'].includes(it.lane)) {
-    a.push(go('Snooze 3d', () => run('Snoozed', () => action('hold', { repo: it.repo, number: it.number, hold: 'snoozed', days: 3 })).then(refresh)));
+    a.push(go('Snooze', () => run('Snoozed until there is new activity', () => action('hold', { repo: it.repo, number: it.number, hold: 'snoozed', until: 'activity' })).then(refresh)));
     a.push(go('Park', () => run('Parked', () => action('hold', { repo: it.repo, number: it.number, hold: 'parked' })).then(refresh)));
   }
   if (it.lane === 'parked') a.push(go('Unpark', () => run('Back in triage', () => action('hold', { repo: it.repo, number: it.number, hold: null })).then(refresh)));
@@ -336,7 +339,7 @@ function matchesFilter(it, filter) {
   const words = String(filter || '').toLowerCase().split(/\s+/).filter(Boolean);
   const hay = `#${it.number} ${it.title} ${it.author} ${it.category} ${it.component} ${it.labels.join(' ')}`.toLowerCase();
   return words.every((w) => (w.startsWith('author:') ? (it.author || '').toLowerCase() === w.slice(7)
-    : w.startsWith('kind:') ? (it.review?.kind || '') === w.slice(5) : w === 'is:stale' ? !!it.review?.stale : hay.includes(w)));
+    : w.startsWith('kind:') ? (it.review?.kind || '') === w.slice(5) : w === 'is:stale' ? !!it.review?.stale : w === 'is:others-resolved' ? it.othersOpen === 0 : hay.includes(w)));
 }
 
 function setFilter(value, { fromInput = false } = {}) {
@@ -359,6 +362,7 @@ const SORTS = {
   me: { dir: 'desc', val: (it) => it.myLast?.at || null },
   review: { dir: 'desc', val: (it) => (it.review ? ({ staged: 3, draft: 2, submitted: 1 }[it.review.status] || 0) * 1000 + it.review.comments : it.job ? 500 : null) },
   updated: { dir: 'desc', val: (it) => it.updated_at || null },
+  parked: { dir: 'asc', val: (it) => it.parkedWhy?.until || (it.parkedWhy ? `~${it.parkedWhy.kind}` : null) },
 };
 function sortItems(list) {
   const { key, dir } = SORTS[S.sort.key] ? S.sort : { key: 'score', dir: 'desc' };
@@ -380,6 +384,16 @@ function sortTh(key, label, cls = '') {
     h('button', { class: 'thSort', onclick: next }, label, h('span', { class: 'arrow' }, on ? (S.sort.dir === 'asc' ? ' ▲' : ' ▼') : '')));
 }
 
+const inTime = (iso) => { const m = (Date.parse(iso) - Date.now()) / 60000; return m < 90 ? `${Math.max(1, Math.round(m))} min` : m < 2160 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} d`; };
+const when = (t) => new Date(t).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+function parkedCell(it) {
+  const w = it.parkedWhy; if (!w) return '';
+  const main = w.kind === 'snoozed' ? [chip('snoozed', 'warn'), h('div', {}, `until ${when(w.until)}`), h('div', { class: 'muted' }, w.expired ? 'expired: back on the next sync' : `in ${inTime(w.until)}`)]
+    : w.kind === 'activity' ? [chip('snoozed', 'warn'), h('div', {}, 'until new commits or a comment or review by someone else'), w.since ? h('div', { class: 'muted' }, `since ${ago(w.since)}`) : null]
+      : w.kind === 'rule' ? [chip('ignore rule'), h('div', {}, w.text.replace(/^ignore rule: /, ''))] : [chip(`${w.kind} by you`, w.kind === 'parked' ? 'warn' : '')];
+  return [...main, it.hold_note ? h('div', { class: 'muted' }, `note: ${it.hold_note}`) : null];
+}
+
 function renderRows() {
   const list = sortItems(boardItems.filter((it) => matchesFilter(it, S.filter)));
   const count = $('#filterCount');
@@ -389,7 +403,7 @@ function renderRows() {
   const showRepo = !S.repo;
   rows.replaceChildren(h('table', {},
     h('thead', {}, h('tr', {}, sortTh('number', 'PR'), sortTh('title', 'Title'), sortTh('score', 'Score', 'right'), sortTh('size', 'Size', 'hideS'),
-      sortTh('ci', 'CI', 'hideS'), sortTh('gate', 'Security'), sortTh('me', 'Me', 'hideS'), sortTh('review', 'Review'), h('th', {}, ''))),
+      sortTh('ci', 'CI', 'hideS'), sortTh('gate', 'Security'), sortTh('me', 'Me', 'hideS'), sortTh('review', 'Review'), S.lane === 'parked' ? sortTh('parked', 'Why parked') : null, h('th', {}, ''))),
     h('tbody', {}, list.map((it) => {
       const key = `${it.repo}#${it.number}`; const open = S.openReasons.has(key);
       const prHref = `#/pr/${it.repo}/${it.number}`;
@@ -414,11 +428,13 @@ function renderRows() {
         h('td', { class: 'small' }, S.submitting.has(key) ? h('div', {}, chip('submitting…', 'running')) : null,
           it.job ? chip(`${it.job.type} ${it.job.status}`, it.job.status) : null,
           it.mergeable === 'CONFLICTING' ? h('div', {}, chip('merge conflicts', 'bad', 'The PR conflicts with its base branch; resolve from the PR page')) : null,
-          it.mergeBlock ? h('div', {}, chip(`${it.mergeBlock.open} open thread(s) block merge`, 'warn', 'GitHub requires every conversation to be resolved before merging')) : null,
+          it.mergeBlock ? h('div', {}, chip(`${it.mergeBlock.open} open thread(s) block merge`, 'warn', 'GitHub requires every conversation to be resolved before merging'),
+            it.othersOpen === 0 ? h('div', { class: 'muted' }, 'only your own threads are open') : it.othersOpen ? h('div', { class: 'muted' }, `${it.othersOpen} by others`) : null) : null,
           it.threadPlan ? h('div', {}, chip(`thread plan: ${it.threadPlan} to check`, 'attn')) : null,
           it.review ? h('div', {}, chip(`${{ 're-review': 're-review', manual: 'your review', initial: 'first review' }[it.review.kind] || it.review.kind} ${it.review.status}`, it.review.status),
             it.review.stale ? [' ', chip('out of date', 'warn', 'The draft was written for an older head')] : null,
             h('div', { class: 'muted' }, `${it.review.comments} comment(s)`)) : null),
+        S.lane === 'parked' ? h('td', { class: 'small' }, parkedCell(it)) : null,
         h('td', {}, rowActions(it)));
     }))));
 }
@@ -473,7 +489,10 @@ function renderPr() {
           h('span', {}, `+${pr.additions} −${pr.deletions} in ${pr.changed_files} files`), h('span', {}, `base ${pr.base_ref}`),
           pr.ci ? chip(`CI ${pr.ci.toLowerCase()}`, pr.ci) : null, pr.draft ? chip('draft') : null,
           ...pr.labels.map((l) => chip(l)), h('span', { class: 'mono' }, `head ${pr.head_sha.slice(0, 10)}`))),
-      h('div', { class: 'actions' }, ext(pr.url, h('button', {}, 'PR on GitHub ↗')), ext(`${pr.url}/files`, h('button', {}, 'Files ↗')))));
+      h('div', { class: 'actions' }, item.hold
+        ? h('button', { title: 'Clear the hold: back in triage', onclick: () => run('Back in triage', () => action('hold', { repo: pr.repo, number: pr.number, hold: null })).then(reloadPr) }, item.hold === 'snoozed' ? 'Unsnooze' : `Un${item.hold === 'ignored' ? 'ignore' : 'park'}`)
+        : h('button', { title: 'Park the PR until there is new activity: new commits, or a comment, reply or review by someone else', onclick: () => run('Snoozed until there is new activity', () => action('hold', { repo: pr.repo, number: pr.number, hold: 'snoozed', until: 'activity' })).then(reloadPr) }, 'Snooze'),
+      ext(pr.url, h('button', {}, 'PR on GitHub ↗')), ext(`${pr.url}/files`, h('button', {}, 'Files ↗')))));
   const tabs = h('nav', { class: 'tabs' }, [['review', `Review${review ? ` (${review.comments.filter((c) => c.include && c.state !== 'removed').length})` : ''}`], ['diff', `Diff (${S.diff?.files.length ?? '?'} files)`],
     ['threads', `Threads (${(pr.analysis?.openThreads || []).length})`], ['description', 'Description']]
     .map(([id, label]) => h('button', { class: S.tab === id ? 'on' : '', onclick: () => { S.tab = id; renderPr(); } }, label)));
@@ -530,11 +549,12 @@ function renderSide() {
   // triage
   const note = h('textarea', { rows: 2, placeholder: 'Private note (never posted)', value: item.note || '',
     onblur: (e) => { if ((e.target.value || null) !== (item.note || null)) action('note', { repo: pr.repo, number: pr.number, note: e.target.value }).then(() => toast('Note saved')); } });
-  const hold = (hv, days) => run(hv ? `Marked ${hv}` : 'Back in triage', () => action('hold', { repo: pr.repo, number: pr.number, hold: hv, days })).then(reloadPr);
+  const hold = (hv, days, until) => run(hv ? `Marked ${hv}` : 'Back in triage', () => action('hold', { repo: pr.repo, number: pr.number, hold: hv, days, until })).then(reloadPr);
   out.push(h('div', { class: 'panel' }, h('h2', {}, `Triage · score ${item.score}`), h('ul', { class: 'reasons' }, item.reasons.map((r) => h('li', {}, r))),
-    h('div', { class: 'actions', style: 'margin:8px 0' }, item.hold ? h('span', { class: 'small' }, chip(item.hold, 'warn'), item.hold_until ? ` until ${item.hold_until.slice(0, 10)}` : '', ' ',
+    h('div', { class: 'actions', style: 'margin:8px 0' }, item.hold ? h('span', { class: 'small' }, chip(item.hold, 'warn'), item.hold_until ? ` until ${when(item.hold_until)}` : item.hold_mark ? ' until new activity' : '', ' ',
       h('button', { class: 'small', onclick: () => hold(null) }, 'Clear')) : [
-      h('button', { class: 'small', onclick: () => hold('snoozed', 3) }, 'Snooze 3d'), h('button', { class: 'small', onclick: () => hold('snoozed', 14) }, '14d'),
+      h('button', { class: 'small primary', title: 'Until new commits, or a comment, reply or review by someone else', onclick: () => hold('snoozed', null, 'activity') }, 'Snooze'),
+      h('button', { class: 'small', onclick: () => hold('snoozed', 3) }, '3d'), h('button', { class: 'small', onclick: () => hold('snoozed', 14) }, '14d'),
       h('button', { class: 'small', onclick: () => hold('parked') }, 'Park'), h('button', { class: 'small ghost', onclick: () => hold('ignored') }, 'Ignore')]),
     note));
   // rounds + events

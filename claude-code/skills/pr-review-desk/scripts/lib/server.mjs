@@ -44,6 +44,24 @@ function state() {
   };
 }
 
+/** Why a PR is in Parked, and until when. */
+function parkedWhy(x) {
+  const mark = db.J(x.hold_mark);
+  if (x.hold === 'snoozed' && x.hold_until) return { kind: 'snoozed', until: x.hold_until, text: `snoozed until ${x.hold_until}`, expired: Date.parse(x.hold_until) <= Date.now() };
+  if (x.hold === 'snoozed' && mark) return { kind: 'activity', since: mark.since || null, text: 'snoozed until new commits or someone else comments' };
+  if (x.hold === 'parked') return { kind: 'parked', text: 'parked by you' };
+  if (x.hold === 'ignored') return { kind: 'ignored', text: 'ignored by you' };
+  const rule = (db.J(x.reasons, []) || []).find((r) => r.startsWith('ignored: '));
+  return { kind: 'rule', text: rule ? `ignore rule: ${rule.slice(9)}` : 'an ignore rule' };
+}
+
+// PRs synced before othersOpenThreads existed: count from the last full read.
+function othersOpenFallback(repo, number, me) {
+  const f = path.join(db.prDir(repo, number), 'pr.json');
+  const raw = fs.existsSync(f) ? db.J(fs.readFileSync(f, 'utf8')) : null;
+  return raw ? triage.othersOpenThreads(raw, me) : null;
+}
+
 function items(repo, lane) {
   const where = [repo ? 'i.repo = ?' : '1=1', lane ? 'i.lane = ?' : `i.lane != 'done'`];
   const rows = db.all(`SELECT i.*, p.title, p.url, p.author, p.association, p.draft, p.head_sha, p.additions, p.deletions, p.changed_files, p.labels, p.ci,
@@ -59,7 +77,9 @@ function items(repo, lane) {
       lane: x.lane, score: x.score, reasons: db.J(x.reasons, []), flags: db.J(x.flags, []), category: x.category, component: x.component,
       size: (x.additions || 0) + (x.deletions || 0), files: x.changed_files, labels: db.J(x.labels, []), ci: x.ci, updated_at: x.updated_at,
       gate: x.gate, gateCurrent: x.gate_sha === x.head_sha, scan: scanSummary(db.J(x.scan)), scanLevel: db.J(x.scan)?.level || null,
-      hold: x.hold, hold_until: x.hold_until, note: x.note,
+      hold: x.hold, hold_until: x.hold_until, holdMark: db.J(x.hold_mark), hold_note: x.hold_note, note: x.note,
+      parkedWhy: x.lane === 'parked' ? parkedWhy(x) : null,
+      othersOpen: a.othersOpenThreads ?? othersOpenFallback(x.repo, x.number, db.meta('login')),
       myLast: a.myLastReview ? { state: a.myLastReview.state, at: a.myLastReview.submittedAt, oid: a.myLastReview.oid } : null, headMoved: !!a.headMoved,
       followUp: followUpReasons(a, x.author, { draft: rv?.status === 'draft' ? rv : null, pr: { head_sha: x.head_sha, analysis: a } }),
       threads: a.threadCounts || {}, reviewDecision: x.review_decision || null, mergeable: a.mergeable || null,
@@ -126,9 +146,15 @@ const ACTIONS = {
   ask: (a) => ({ job: jobs.enqueue(a.repo, Number(a.number), 'ask', { instructions: a.instructions }) }),
   hold: (a) => {
     const hold = a.hold || null;
-    const until = hold === 'snoozed' ? new Date(Date.now() + (Number(a.days) || 3) * 86400000).toISOString() : null;
-    db.run('UPDATE items SET hold = ?, hold_until = ?, hold_note = ?, updated_at = ? WHERE repo = ? AND number = ?', hold, until, a.note || null, db.now(), a.repo, Number(a.number));
-    db.event(a.repo, Number(a.number), hold ? `#${a.number} ${hold}${until ? ` until ${until.slice(0, 10)}` : ''}${a.note ? `: ${a.note}` : ''}` : `#${a.number} back in triage`);
+    const n = Number(a.number);
+    // Snooze until activity: remember the head and the latest activity by others; the next one wakes the PR.
+    const onActivity = hold === 'snoozed' && a.until === 'activity';
+    const until = hold === 'snoozed' && !onActivity ? new Date(Date.now() + (Number(a.days) || 3) * 86400000).toISOString() : null;
+    const pr = db.pr(a.repo, n);
+    // Only activity after now counts (what came before is what the human just looked at).
+    const mark = onActivity ? db.S({ head: pr.head_sha, at: db.now(), since: db.now() }) : null;
+    db.run('UPDATE items SET hold = ?, hold_until = ?, hold_mark = ?, hold_note = ?, updated_at = ? WHERE repo = ? AND number = ?', hold, until, mark, a.note || null, db.now(), a.repo, n);
+    db.event(a.repo, n, hold ? `#${a.number} ${hold}${until ? ` until ${until.slice(0, 16).replace('T', ' ')}` : onActivity ? ' until new activity' : ''}${a.note ? `: ${a.note}` : ''}` : `#${a.number} back in triage`);
     return triage.refreshItem(a.repo, Number(a.number));
   },
   gate: (a) => {

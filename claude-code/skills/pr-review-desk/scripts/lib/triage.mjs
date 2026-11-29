@@ -65,6 +65,32 @@ function ignoredBy(cfg, pr) {
 }
 
 /** The author's own activity on the PR (conversation comments, thread replies, reviews), newest first. */
+const isBot = (login) => !login || /\[bot\]$|^github-actions$/.test(login);
+
+/** The latest activity on the PR by anyone but me (and bots): a comment, a thread reply or a review. */
+export function othersActivity(raw, me) {
+  let last = null;
+  const see = (who, at, kind) => { if (!at || who === me || isBot(who)) return; if (!last || at > last.at) last = { at, who, kind }; };
+  for (const c of raw.comments?.nodes || []) see(c.author?.login, c.createdAt, 'comment');
+  for (const t of raw.reviewThreads?.nodes || []) for (const c of t.comments?.nodes || []) see(c.author?.login, c.createdAt, 'thread reply');
+  for (const r of raw.reviews?.nodes || []) see(r.author?.login, r.submittedAt, 'review');
+  return last;
+}
+
+/** Open threads started by someone other than me: when none, my own threads are all that keep an approved PR from merging. */
+export function othersOpenThreads(raw, me) {
+  return (raw.reviewThreads?.nodes || []).filter((t) => !t.isResolved && t.comments?.nodes?.[0]?.author?.login !== me).length;
+}
+
+/** A snooze "until new activity" wakes on new commits or on a comment, reply or review from someone else. */
+export function activityWake(pr, mark) {
+  if (!mark) return null;
+  if (mark.head && pr.head_sha && pr.head_sha !== mark.head) return `new commits (${pr.head_sha.slice(0, 7)})`;
+  const o = pr.analysis?.othersActivity;
+  if (o && (!mark.at || o.at > mark.at)) return `${o.kind} by ${o.who}`;
+  return null;
+}
+
 export function authorActivity(raw) {
   const author = raw.author?.login; const out = [];
   if (!author) return out;
@@ -110,6 +136,7 @@ export function laneOf({ pr, item, review, job }) {
   if (!pr || pr.state !== 'OPEN') return 'done';
   if (item.hold === 'parked' || item.hold === 'ignored') return 'parked';
   if (item.hold === 'snoozed' && item.hold_until && Date.parse(item.hold_until) > Date.now()) return 'parked';
+  if (item.hold === 'snoozed' && !item.hold_until && item.hold_mark && !activityWake(pr, db.J(item.hold_mark))) return 'parked';
   if (['flagged', 'suspicious'].includes(item.gate) && item.gate_sha === pr.head_sha) return 'security';
   if (job) return job.status === 'queued' ? 'queued' : job.status === 'waiting' ? 'check' : 'reviewing';
   // A draft written for an older head needs a new round, not a check of comments about code that changed.
@@ -156,7 +183,8 @@ function scoreItem(repo, cfg, pr, raw, me, engagedReasons) {
 }
 
 function upsertPr(repo, raw, me) {
-  const analysis = { ...P.analyzePr(raw, me), authorActivity: authorActivity(raw), mergeable: raw.mergeable || null };
+  const analysis = { ...P.analyzePr(raw, me), authorActivity: authorActivity(raw), mergeable: raw.mergeable || null,
+    othersActivity: othersActivity(raw, me), othersOpenThreads: othersOpenThreads(raw, me) };
   // A merge from the base that I made with "Update branch" when approving is not new work from the author.
   if (analysis.headMoved && updatedByMe(repo, raw.number, analysis.myLastReview?.oid, raw.headRefOid)) { analysis.headMoved = false; analysis.headUpdatedByMe = true; }
   const labels = (raw.labels?.nodes || []).map((l) => l.name);
@@ -197,6 +225,15 @@ export function refreshItem(repo, number, { raw = null, me = null, engaged = nul
     db.run('UPDATE items SET score = ?, reasons = ?, flags = ?, category = ?, component = ? WHERE repo = ? AND number = ?',
       s.score, db.S(s.reasons), db.S(s.flags), s.category, s.component, repo, number);
     item = db.item(repo, number);
+  }
+  // Snoozed until activity: wake up (and clear the hold) on new commits or someone else's comment or review.
+  if (item.hold === 'snoozed' && !item.hold_until && item.hold_mark) {
+    const why = pr.state === 'OPEN' ? activityWake(pr, db.J(item.hold_mark)) : null;
+    if (why) {
+      db.run('UPDATE items SET hold = NULL, hold_mark = NULL, hold_note = NULL WHERE repo = ? AND number = ?', repo, number);
+      db.event(repo, number, `#${number}: snooze ended: ${why}`);
+      item = db.item(repo, number);
+    }
   }
   // A change being prepared is not a review: the PR stays in its lane (the PR page shows the change).
   const job = db.get(`SELECT * FROM jobs WHERE repo = ? AND number = ? AND status IN ('queued','running','waiting') AND type != 'change' ORDER BY id LIMIT 1`, repo, number);
