@@ -26,6 +26,8 @@ button.danger { color: var(--bad); border-color: var(--bad); }
 button.ghost { background: transparent; }
 button:disabled { opacity: .45; cursor: default; }
 select, input, textarea { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 7px; }
+/* Typed but not saved yet (app.js drafts): kept across re-renders; leaving its view asks first. */
+input.draft, textarea.draft { border-color: var(--warn); background: var(--warn-bg); }
 .top { display: flex; gap: 10px; align-items: center; padding: 10px 20px; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
 .brand { font-weight: 650; }
 main { padding: 18px 20px 60px; max-width: 1500px; margin: 0 auto; }

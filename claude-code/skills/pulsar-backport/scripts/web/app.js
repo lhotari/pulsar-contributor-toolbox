@@ -2,16 +2,64 @@
 const $ = (s, el = document) => el.querySelector(s);
 const h = (tag, attrs = {}, ...kids) => {
   const el = document.createElement(tag);
+  let draftOf = null;
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v == null || v === false) continue;
     if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else if (k === 'class') el.className = v;
     else if (k === 'html') el.innerHTML = v;
+    else if (k === 'draft') draftOf = v;
     else el.setAttribute(k, v === true ? '' : v);
   }
   for (const c of kids.flat()) if (c != null && c !== false) el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  if (draftOf) bindDraft(el, draftOf);
   return el;
 };
+
+// ---------- drafts: what is typed survives re-renders, and leaving it unsaved asks first ----------
+// The UI re-renders from the server's state (every 4 s and after each action), which would put a field back to its
+// saved value. A field given `draft: draft(key, label, scope)` keeps what was typed until it is saved: a re-render
+// puts the typed text back (marked .draft), and leaving the view it belongs to (another tab, another session, closing
+// its dialog or row, reloading the page) asks before the text is discarded. Scopes: 'plan' (Plan review and All
+// items), 'session' (the session header) or the id of the dialog the field is in.
+const DRAFTS = new Map();   // key -> { key, label, scope, sid, pr, value }
+const draft = (key, label, scope, pr = null) => ({ key: `${S.sid}|${scope}|${key}`, label, scope, sid: S.sid, pr });
+function bindDraft(el, meta) {
+  const b = { ...meta, orig: el.value };   // the saved value the field was rendered with
+  el._draft = b; el.dataset.draft = b.key;
+  const d = DRAFTS.get(b.key);
+  if (d && d.value === b.orig) DRAFTS.delete(b.key);   // saved meanwhile (elsewhere, or by the CLI)
+  else if (d) { el.value = d.value; el.classList.add('draft'); }
+}
+document.addEventListener('input', (e) => {
+  const el = e.target; const b = el._draft; if (!b) return;
+  if (el.value === b.orig) { DRAFTS.delete(b.key); el.classList.remove('draft'); }
+  else { DRAFTS.set(b.key, { ...b, value: el.value }); el.classList.add('draft'); }
+});
+/** The field's text is saved: it is no longer a draft. */
+function draftSaved(el) {
+  const b = el?._draft; if (!b) return;
+  DRAFTS.delete(b.key); b.orig = el.value; el.classList.remove('draft');
+}
+/** For fields that save on change: the draft ends when the save starts (so a click elsewhere does not ask about it) and comes back if the save fails. */
+async function autosave(el, save) {
+  const b = el._draft; const value = el.value; const had = b && DRAFTS.get(b.key);
+  if (b) DRAFTS.delete(b.key);
+  const ok = await save(value);
+  if (!b) return;
+  if (ok) { b.orig = value; if (el.value === value) el.classList.remove('draft'); }
+  else if (had) DRAFTS.set(b.key, { ...b, value });
+}
+/** The drafts of the open session that `pred` selects. */
+const draftsWhere = (pred) => [...DRAFTS.values()].filter((d) => d.sid === S.sid && pred(d));
+/** Asks before `what` discards these drafts; true when there are none or the user lets them go (they are dropped). */
+function leaveDrafts(list, what) {
+  if (!list.length) return true;
+  const ok = confirm(`${what} discards text you typed but did not save:\n${list.map((d) => `  • ${d.label}: “${d.value.trim().slice(0, 80)}${d.value.trim().length > 80 ? '…' : ''}”`).join('\n')}\n\nOK discards it. Cancel keeps you here so you can save it.`);
+  if (ok) for (const d of list) DRAFTS.delete(d.key);
+  return ok;
+}
+window.addEventListener('beforeunload', (e) => { if (DRAFTS.size) { e.preventDefault(); e.returnValue = ''; } });
 const chip = (text, cls = text) => h('span', { class: `chip ${cls || ''}` }, text);
 const prTitle = (pr) => (S.plan?.items || []).find((it) => it.pr === Number(pr))?.title || null;
 const prLink = (pr) => h('a', { href: `https://github.com/apache/pulsar/pull/${pr}`, target: '_blank', rel: 'noopener', title: prTitle(pr), onclick: (e) => e.stopPropagation() }, `#${pr}`);
@@ -124,9 +172,12 @@ async function loadSessions() {
   sel.value = S.sid || '';
   $('#empty').hidden = !!S.sid; $('#session').hidden = !S.sid;
 }
-$('#sessionPick').onchange = (e) => { S.sid = e.target.value; S.plan = null; try { localStorage.setItem('bpt-session', S.sid); } catch {} refresh(true); };
+$('#sessionPick').onchange = (e) => {
+  if (!leaveDrafts(draftsWhere(() => true), `Switching to session ${e.target.value}`)) { e.target.value = S.sid; return; }
+  S.sid = e.target.value; S.plan = null; try { localStorage.setItem('bpt-session', S.sid); } catch {} refresh(true); };
 $('#showArchived').onchange = async () => { await loadSessions(); refresh(true); };
 $('#newSession').onclick = () => {
+  $('#newForm').reset();
   const sel = $('#newAfter');
   sel.replaceChildren(h('option', { value: '' }, '— none: give the starting point —'),
     ...S.sessions.filter((s) => !s.archived || s.id === S.sid).map((s) => h('option', { value: s.id }, `${s.title} (${s.id})`)));
@@ -134,8 +185,14 @@ $('#newSession').onclick = () => {
   els.scope.value = 'both'; newScope();
   $('#newAfterNote').textContent = 'Starts after the last master commit the chosen session evaluated, with its branches (a release that is already tagged moves to the next patch version).';
   els.id.value = proposeId();
+  newSnapshot = newFormState();
   $('#newDialog').showModal();
 };
+// What the New session dialog was opened with: closing it without creating asks when something was filled in since.
+let newSnapshot = null;
+const newFormState = () => JSON.stringify([...$('#newForm').elements].filter((x) => x.name).map((x) => x.value));
+const leaveNewDialog = () => newFormState() === newSnapshot || confirm('Close the New session dialog and discard what you filled in?');
+$('#newDialog').addEventListener('cancel', (e) => { if (!leaveNewDialog()) e.preventDefault(); });
 /** "YYYY-mm-dd-backports", then "-2", "-3", ... when the day already has sessions (archived ones included). */
 function proposeId() {
   const d = new Date(); const p = (n) => String(n).padStart(2, '0');
@@ -164,7 +221,8 @@ $('#newAfter').onchange = async (e) => {
   } catch (err) { toast(err.message, true); }
 };
 $('#newForm').addEventListener('submit', async (e) => {
-  if (e.submitter?.value !== 'ok') return;
+  if (e.submitter?.value !== 'ok') { if (!leaveNewDialog()) e.preventDefault(); return; }
+  if (!leaveDrafts(draftsWhere(() => true), 'Creating a session (it opens instead of this one)')) { e.preventDefault(); return; }
   const f = Object.fromEntries(new FormData(e.target));
   if (f.after) { delete f.sincePr; f.sinceSha = e.target.elements.sinceSha.value; }
   if (f.scope === 'list') { delete f.after; delete f.sincePr; delete f.sinceSha; }
@@ -365,23 +423,22 @@ function renderCustom(s) {
   const sig = JSON.stringify([cfg.instructions || '', (cfg.list || []).map((x) => x.pr), ro]);
   if (box.dataset.sig === sig && box.dataset.sid === S.sid) return;
   if (box.dataset.sid === S.sid && box.contains(document.activeElement) && /^(TEXTAREA|INPUT)$/.test(document.activeElement.tagName)) return;
-  if (box.dataset.sid === S.sid && box.querySelector('[data-dirty]')) return;
+  if (box.dataset.sid === S.sid && box.querySelector('.draft')) return;
   box.dataset.sig = sig; box.dataset.sid = S.sid;
-  const save = (what, args, msg) => api(`sessions/${S.sid}/${what}`, args).then((r) => { box.dataset.sig = ''; box.querySelectorAll('[data-dirty]').forEach((x) => delete x.dataset.dirty); toast(msg(r)); refresh(true); return r; }).catch((e) => toast(e.message, true));
-  const dirty = (e) => { e.target.dataset.dirty = '1'; };
+  const save = (what, args, msg, field) => api(`sessions/${S.sid}/${what}`, args).then((r) => { box.dataset.sig = ''; draftSaved(field); toast(msg(r)); refresh(true); return r; }).catch((e) => toast(e.message, true));
   const out = [];
   if (cfg.scope === 'list' || cfg.list?.length || !ro) {
-    const input = h('input', { class: 'ask', placeholder: 'PRs or commits, e.g. 27424 4e1dd1895ec', oninput: dirty, disabled: ro });
+    const input = h('input', { class: 'ask', placeholder: 'PRs or commits, e.g. 27424 4e1dd1895ec', disabled: ro, draft: ro ? null : draft('list', `PRs or commits to add to or remove from the ${cfg.scope === 'list' ? 'list' : '"Also backport" list'}`, 'session') });
     out.push(h('div', { class: 'customList small' }, h('b', {}, cfg.scope === 'list' ? 'Listed: ' : 'Also backport: '), ...(cfg.list || []).flatMap((x) => [prLink(x.pr), ' ']),
       cfg.list?.length ? null : h('span', { class: 'muted' }, 'none '),
       ro ? null : h('span', { class: 'askBox' }, input,
-        h('button', { class: 'ghost', onclick: () => input.value.trim() && save('list', { add: input.value }, (r) => (r.added.length ? `Added ${r.added.map((p) => `#${p}`).join(', ')}; discovery queued` : 'Already listed')) }, 'Add'),
-        h('button', { class: 'ghost', onclick: () => input.value.trim() && confirm(`Remove ${input.value.trim()} from the list? ${cfg.scope === 'list' ? 'Its decisions become "skip".' : 'In the range it goes back to its recommendation; one that was only here because it was listed becomes "skip".'}`) && save('list', { remove: input.value }, (r) => `Removed ${r.removed.map((p) => `#${p}`).join(', ') || 'nothing'}`) }, 'Remove'))));
+        h('button', { class: 'ghost', onclick: () => input.value.trim() && save('list', { add: input.value }, (r) => (r.added.length ? `Added ${r.added.map((p) => `#${p}`).join(', ')}; discovery queued` : 'Already listed'), input) }, 'Add'),
+        h('button', { class: 'ghost', onclick: () => input.value.trim() && confirm(`Remove ${input.value.trim()} from the list? ${cfg.scope === 'list' ? 'Its decisions become "skip".' : 'In the range it goes back to its recommendation; one that was only here because it was listed becomes "skip".'}`) && save('list', { remove: input.value }, (r) => `Removed ${r.removed.map((p) => `#${p}`).join(', ') || 'nothing'}`, input) }, 'Remove'))));
   }
-  const ta = h('textarea', { rows: 4, oninput: dirty, disabled: ro, placeholder: 'Free-text instructions every Claude worker of this session gets: triage, resolve, verify, CI fixes, reviews and explanations.' }, cfg.instructions || '');
-  out.push(h('details', { class: 'instructions small', open: !cfg.instructions && cfg.scope === 'list' ? true : undefined },
+  const ta = h('textarea', { rows: 4, disabled: ro, draft: ro ? null : draft('instructions', 'Instructions for the workers', 'session'), placeholder: 'Free-text instructions every Claude worker of this session gets: triage, resolve, verify, CI fixes, reviews and explanations.' }, cfg.instructions || '');
+  out.push(h('details', { class: 'instructions small', open: (!cfg.instructions && cfg.scope === 'list') || ta.classList.contains('draft') ? true : undefined },
     h('summary', {}, h('b', {}, 'Instructions for the workers: '), cfg.instructions ? (cfg.instructions.split('\n')[0]).slice(0, 140) + (cfg.instructions.length > 140 || cfg.instructions.includes('\n') ? '…' : '') : h('span', { class: 'muted' }, 'none')),
-    ta, ro ? null : h('div', {}, h('button', { class: 'ghost', onclick: () => save('instructions', { instructions: ta.value }, (r) => (r.instructions ? 'Instructions saved; new jobs get them' : 'Instructions cleared')) }, 'Save instructions'))));
+    ta, ro ? null : h('div', {}, h('button', { class: 'ghost', onclick: () => save('instructions', { instructions: ta.value }, (r) => (r.instructions ? 'Instructions saved; new jobs get them' : 'Instructions cleared'), ta) }, 'Save instructions'))));
   box.replaceChildren(...out);
 }
 
@@ -426,7 +483,10 @@ async function showLabels() {
 }
 
 // ---------- tabs ----------
-function setTab(t) { if (t === 'report') S.report = null; S.tab = t; try { localStorage.setItem('bpt-tab', t); } catch {} renderTabs(); refresh(); }
+function setTab(t) {
+  const planTab = (x) => x === 'plan' || x === 'all';
+  if (planTab(S.tab) && !planTab(t) && !leaveDrafts(draftsWhere((d) => d.scope === 'plan'), 'Leaving the plan')) return;
+  if (t === 'report') S.report = null; S.tab = t; try { localStorage.setItem('bpt-tab', t); } catch {} renderTabs(); refresh(); }
 function renderTabs() {
   const s = S.summary;
   const started = s.lanes.filter((l) => l.phase !== 'not-started');
@@ -539,12 +599,13 @@ async function decide(items) {
   } catch (e) { toast(e.message, true); }
 }
 async function setValue(pr, value, note) {
-  try { await api(`sessions/${S.sid}/value`, { pr, value, note }); const it = S.plan.items.find((x) => x.pr === pr); it.assessment = { ...(it.assessment || {}), value, valueSource: 'user', ...(note !== undefined ? { valueNote: note } : {}) }; toast('Value saved'); renderPlan(); }
-  catch (e) { toast(e.message, true); }
+  try { await api(`sessions/${S.sid}/value`, { pr, value, note }); const it = S.plan.items.find((x) => x.pr === pr); it.assessment = { ...(it.assessment || {}), value, valueSource: 'user', ...(note !== undefined ? { valueNote: note } : {}) }; toast('Value saved'); renderPlan(); return true; }
+  catch (e) { toast(e.message, true); return false; }
 }
 const VALUES = ['high', 'medium', 'low'];
 const valueCls = (v) => (v === 'high' ? 'pick' : v === 'medium' ? 'maybe' : '');
 async function review(prs, reviewed = true) {
+  if (reviewed && S.tab === 'plan' && !leaveDrafts(draftsWhere((d) => d.scope === 'plan' && prs.includes(d.pr)), `Accepting ${prs.length > 1 ? `${prs.length} PRs` : `#${prs[0]}`} (it leaves the review list)`)) return;
   try {
     const r = await api(`sessions/${S.sid}/review`, { prs, reviewed });
     const set = new Set(r.prs);
@@ -566,7 +627,9 @@ function planRow(it, lanes, mode, inGroup) {
     : it.reviewed_at
       ? h('td', {}, h('div', { class: 'cell2' }, chip('reviewed', 'done'), h('button', { class: 'ghost small', onclick: (e) => { e.stopPropagation(); review([it.pr], false); } }, 'Undo')))
       : h('td', {}, h('button', { class: 'primary small', title: `Accept: ${decisionSummary(it, lanes)}`, onclick: (e) => { e.stopPropagation(); review([it.pr]); } }, '✓ Accept'));
-  const tr = h('tr', { class: `row${inGroup ? ' inGroup' : ''}${it.reviewed_at ? ' reviewed' : ''}`, onclick: () => { S.open.has(it.pr) ? S.open.delete(it.pr) : S.open.add(it.pr); renderPlan(); } },
+  const tr = h('tr', { class: `row${inGroup ? ' inGroup' : ''}${it.reviewed_at ? ' reviewed' : ''}`, onclick: () => {
+    if (S.open.has(it.pr)) { if (!leaveDrafts(draftsWhere((d) => d.scope === 'plan' && d.pr === it.pr), `Closing #${it.pr}`)) return; S.open.delete(it.pr); } else S.open.add(it.pr);
+    renderPlan(); } },
     h('td', { class: 'title' }, prLink(it.pr), ' ', it.round === S.summary.config.round && S.summary.config.round > 1 ? chip('new', 'new') : null, ' ', strip(it.title),
       it.kind === 'flaky' ? h('span', {}, ' ', chip('flaky', '')) : null,
       it.stats?.pulledIn?.length ? h('span', { title: `Merged before the plan's first PR; added because ${it.stats.pulledIn.map((x) => `#${x}`).join(', ')} depend(s) on it` }, ' ', chip(`dependency of ${it.stats.pulledIn.map((x) => `#${x}`).join(', ')}`, 'maybe')) : null,
@@ -716,13 +779,13 @@ function commentEditor(it) {
     return h('div', { class: 'comment small' }, h('b', {}, 'Comment posted '), st.url ? h('a', { href: st.url, target: '_blank', rel: 'noopener' }, 'on GitHub') : null, h('div', { class: 'muted' }, it.comment));
   }
   const id = `cm-${it.pr}`;
-  const save = async (text) => { try { await api(`sessions/${S.sid}/comment`, { pr: it.pr, text }); it.comment = text.trim() || null; it.comment_state = it.comment ? { status: 'pending' } : null; toast(it.comment ? 'Comment queued' : 'Comment removed'); renderPlan(); refresh(); } catch (e) { toast(e.message, true); } };
+  const save = async (text) => { try { await api(`sessions/${S.sid}/comment`, { pr: it.pr, text }); draftSaved($(`#${id}`)); it.comment = text.trim() || null; it.comment_state = it.comment ? { status: 'pending' } : null; toast(it.comment ? 'Comment queued' : 'Comment removed'); renderPlan(); refresh(); } catch (e) { toast(e.message, true); } };
   return h('div', { class: 'comment', onclick: (e) => e.stopPropagation() },
     h('div', { class: 'small' }, h('b', {}, 'Comment to post on this PR'), h('span', { class: 'muted' }, ' — posted from your gh account after every branch is pushed and green'),
       st.status === 'failed' ? h('span', {}, ' ', chip('failed', 'failed'), ` ${st.error || ''}`) : null),
-    h('textarea', { id, rows: 3, placeholder: 'e.g. This PR would need to be separately backported to branch-4.2 & branch-4.0 since the fix depends on #27039.' }, it.comment || ''),
+    h('textarea', { id, rows: 3, draft: draft(`comment:${it.pr}`, `Comment for #${it.pr}`, 'plan', it.pr), placeholder: 'e.g. This PR would need to be separately backported to branch-4.2 & branch-4.0 since the fix depends on #27039.' }, it.comment || ''),
     h('div', { class: 'laneButtons' },
-      h('button', { onclick: async () => { const r = await api(`sessions/${S.sid}/comment`, { pr: it.pr, template: 'separate-backport' }); const ta = $(`#${id}`); ta.value = r.text + (ta.value ? `\n\n${ta.value}` : ''); ta.focus(); } }, 'Insert "needs a separate backport"'),
+      h('button', { onclick: async () => { const r = await api(`sessions/${S.sid}/comment`, { pr: it.pr, template: 'separate-backport' }); const ta = $(`#${id}`); ta.value = r.text + (ta.value ? `\n\n${ta.value}` : ''); ta.dispatchEvent(new Event('input', { bubbles: true })); ta.focus(); } }, 'Insert "needs a separate backport"'),
       h('button', { class: 'primary', onclick: () => save($(`#${id}`).value) }, it.comment ? 'Update comment' : 'Queue comment'),
       it.comment ? h('button', { class: 'ghost', onclick: () => save('') }, 'Remove') : null));
 }
@@ -735,17 +798,18 @@ function planDetail(it, lanes) {
     d.status !== 'dismissed' ? h('button', { class: 'ghost', onclick: () => setDep(d.id, 'dismissed') }, 'Dismiss') : null);
   return h('div', {},
     h('div', { class: 'grid2' }, ...kv('Impact', a.impact), h('div', { class: 'muted small' }, 'Value note'),
-      h('div', {}, h('input', { value: a.valueNote || '', size: 90, placeholder: 'Who benefits and how', onclick: (e) => e.stopPropagation(), onchange: (e) => setValue(it.pr, a.value || null, e.target.value) })), ...kv('Risk note', a.riskNote), ...kv('Reason', a.reason), ...kv('Labels', it.labels.join(', ')),
+      h('div', {}, h('input', { value: a.valueNote || '', size: 90, placeholder: 'Who benefits and how', draft: draft(`valueNote:${it.pr}`, `Value note of #${it.pr}`, 'plan', it.pr), onclick: (e) => e.stopPropagation(), onchange: (e) => autosave(e.target, (v) => setValue(it.pr, a.value || null, v)) })), ...kv('Risk note', a.riskNote), ...kv('Reason', a.reason), ...kv('Labels', it.labels.join(', ')),
       ...kv('Change', `${it.stats.files} files, ${it.stats.main} main Java, +${it.stats.add} −${it.stats.del} · ${short(it.sha)} · merged ${when(it.merged_at)}`),
       ...lanes.flatMap((l) => { const t = it.targets[l.branch]; if (!t || t.on_branch) return [];
         return kv(l.branch, h('div', {}, t.evidence ? h('div', {}, `Bug: ${t.bug || '?'} — ${t.evidence}`) : null, t.adapt ? h('div', {}, `Adapt: ${t.adapt}`) : null,
           t.dryrun?.conflicts?.length ? h('div', { class: 'small' }, `Dry run on ${t.dryrun.head}: ${t.dryrun.conflicts.map((c) => `${c.file}${c.test ? ' (test)' : ''} ${c.hunks}h`).join(', ')}`) : null,
-          h('div', {}, h('input', { value: t.note || '', placeholder: 'Port note', size: 70, onclick: (e) => e.stopPropagation(), onchange: (e) => api(`sessions/${S.sid}/note`, { pr: it.pr, branch: l.branch, note: e.target.value }).then(() => toast('Note saved')) })),
+          h('div', {}, h('input', { value: t.note || '', placeholder: 'Port note', size: 70, draft: draft(`note:${it.pr}:${l.branch}`, `Port note of #${it.pr} for ${l.branch}`, 'plan', it.pr), onclick: (e) => e.stopPropagation(),
+            onchange: (e) => autosave(e.target, (note) => api(`sessions/${S.sid}/note`, { pr: it.pr, branch: l.branch, note }).then(() => { t.note = note; toast('Note saved'); return true; }, (err) => { toast(err.message, true); return false; })) })),
           t.decision_note ? h('div', { class: 'small muted' }, t.decision_note) : null)); })),
     commentEditor(it),
     h('div', { class: 'deps' }, ...it.deps.map(depRow),
-      h('div', { class: 'dep small' }, 'Add dependency: #', h('input', { size: 7, id: `dep-${it.pr}`, onclick: (e) => e.stopPropagation() }),
-        h('button', { onclick: async (e) => { e.stopPropagation(); const v = Number($(`#dep-${it.pr}`).value); if (!v) return; try { depToast(await api(`sessions/${S.sid}/deps`, { pr: it.pr, dependsOn: v }), `Dependency #${it.pr} → #${v} added`); } catch (err) { toast(err.message, true); } S.plan = null; refresh(true); } }, 'Add'),
+      h('div', { class: 'dep small' }, 'Add dependency: #', h('input', { size: 7, id: `dep-${it.pr}`, draft: draft(`dep:${it.pr}`, `Dependency to add to #${it.pr}`, 'plan', it.pr), onclick: (e) => e.stopPropagation() }),
+        h('button', { onclick: async (e) => { e.stopPropagation(); const field = $(`#dep-${it.pr}`); const v = Number(field.value.replace(/^#/, '')); if (!v) return; try { depToast(await api(`sessions/${S.sid}/deps`, { pr: it.pr, dependsOn: v }), `Dependency #${it.pr} → #${v} added`); field.value = ''; draftSaved(field); } catch (err) { toast(err.message, true); } S.plan = null; refresh(true); } }, 'Add'),
         h('span', { class: 'grow' }),
         h('button', { class: 'ghost', onclick: (e) => { e.stopPropagation(); api(`sessions/${S.sid}/include`, { pr: it.pr, include: !!it.excluded }).then(() => { S.plan = null; refresh(true); }); } }, it.excluded ? 'Include in scope' : 'Exclude from scope'))));
 }
@@ -879,15 +943,16 @@ const explainJob = (branch, pr) => explainJobs(branch, pr)[0];
  * Explain / ask a question, for one compared pick: an optional question and the Explain button (empty: the full
  * explanation), the running jobs, and the explanation and answers recorded so far.
  */
-function explainBlock(branch, c) {
+function explainBlock(branch, c, scope) {
   const running = explainJobs(branch, c.pr);
   if (running.length) (S.explaining ||= new Set()).add(`${branch}:${c.pr}`);   // reload the view when they are done
   const list = c.explanations || [];
-  const q = h('input', { class: 'ask', type: 'text', placeholder: 'Ask a question about this backport (optional)', 'aria-label': 'Question for the explain worker',
+  const q = h('input', { class: 'ask', type: 'text', placeholder: 'Ask a question about this backport (optional)', 'aria-label': 'Question for the explain worker', draft: draft(`explain:${branch}:${c.pr}`, `Question about #${c.pr} on ${branch}`, scope),
     onkeydown: (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); go.click(); } } });
   const go = h('button', { title: 'A Claude worker reads the hunks, the resolve history, the branch code and the PR (read only). Empty question: it explains in detail why the pick is backported this way; otherwise it answers the question.',
     onclick: async () => {
       await act('explain', branch, { pr: c.pr, question: q.value.trim() || undefined });
+      q.value = ''; draftSaved(q);
       (S.explaining ||= new Set()).add(`${branch}:${c.pr}`);
       if ($('#laneCmpDialog').open) renderLaneCompare(); if ($('#cmpDialog').open) renderCompare();   // the job's spinner
     } }, 'Explain');
@@ -942,10 +1007,10 @@ function renderCompare() {
     cc.rules.length ? h('div', {}, h('b', {}, 'Intent rules'), rulesList(cc)) : null,
     cc.adaptations ? h('div', { class: 'small' }, h('b', {}, 'Kept differences (resolver): '), prose(cc.adaptations.text)) : null,
     cc.intentAccepted ? h('div', { class: 'small' }, h('b', {}, 'Adaptation accepted: '), cc.intentAccepted.reason) : null,
-    explainBlock(b, cc).body,
+    explainBlock(b, cc, 'cmpDialog').body,
     h('div', { class: 'actions' },
       failing(cc).length ? h('button', { onclick: () => acceptIntent(b, cc, () => $('#cmpDialog').close()) }, 'Accept the adaptation') : null,
-      explainBlock(b, cc).btn,
+      explainBlock(b, cc, 'cmpDialog').btn,
       r?.verdict === 'concern' && !r.accepted ? h('button', { class: 'primary', onclick: async () => { const t = prompt('Instructions for the worker (optional):', ''); if (t === null) return; await act('fix-review', b, { pr, instructions: t || undefined }); $('#cmpDialog').close(); } }, 'Fix it with Claude') : null,
       r?.verdict === 'concern' && !r.accepted ? h('button', { onclick: async () => { const t = prompt('Why is the backport right as it is?', ''); if (!t) return; await act('accept-review', b, { pr, reason: t }); $('#cmpDialog').close(); } }, 'Accept as is') : null,
       r ? h('button', { class: 'ghost', onclick: async () => { await act('review-again', b, { pr }); $('#cmpDialog').close(); } }, 'Review again') : null));
@@ -980,10 +1045,10 @@ function renderLaneCompare() {
         failing(c).length ? chip(`${failing(c).length} failing rule(s)`, 'conflict') : null,
         h('span', { class: 'muted small' }, c.error || countsText(c.counts)), h('span', { class: 'grow' }),
         failing(c).length ? h('button', { onclick: () => acceptIntent(b, c, loadLaneCompare) }, 'Accept the adaptation') : null,
-        explainBlock(b, c).btn,
+        explainBlock(b, c, 'laneCmpDialog').btn,
         h('button', { class: 'ghost', onclick: () => openCompare(b, c.pr) }, 'Review and both diffs')),
       rulesList(c),
-      explainBlock(b, c).body,
+      explainBlock(b, c, 'laneCmpDialog').body,
       c.adaptations ? h('div', { class: 'small' }, h('b', {}, 'Kept differences (resolver): '), prose(c.adaptations.text)) : null,
       c.intentAccepted ? h('div', { class: 'small muted' }, `Adaptation accepted: ${c.intentAccepted.reason}`) : null,
       ...(files.length ? files : [h('p', { class: 'muted small' }, 'Every hunk is the same change as master\'s.')]));
@@ -992,8 +1057,16 @@ function renderLaneCompare() {
 $('#laneCmpSame').onchange = () => loadLaneCompare();
 $('#laneCmpDiffer').onchange = renderLaneCompare;
 $('#laneCmpRules').onchange = renderLaneCompare;
-$('#laneCmpClose').onclick = () => { $('#laneCmpDialog').close(); S.laneCmp = null; };
-$('#cmpClose').onclick = () => { $('#cmpDialog').close(); S.cmp = null; };
+/** Close and Escape ask before discarding the drafts typed in the dialog; any close drops them. */
+function guardDialog(id, onClose) {
+  const dlg = $(`#${id}`);
+  const ok = () => leaveDrafts(draftsWhere((d) => d.scope === id), 'Closing this view');
+  dlg.addEventListener('cancel', (e) => { if (!ok()) e.preventDefault(); });
+  dlg.addEventListener('close', () => { for (const d of draftsWhere((x) => x.scope === id)) DRAFTS.delete(d.key); onClose(); });
+  return () => { if (ok()) dlg.close(); };
+}
+$('#laneCmpClose').onclick = guardDialog('laneCmpDialog', () => { S.laneCmp = null; });
+$('#cmpClose').onclick = guardDialog('cmpDialog', () => { S.cmp = null; });
 
 // ---------- activity and jobs ----------
 function renderActivity() {
@@ -1009,7 +1082,9 @@ function renderJobs() {
         ['failed', 'cancelled'].includes(j.status) ? h('button', { onclick: async () => { await api(`jobs/${j.id}/retry`, {}); refresh(true); } }, 'Retry') : null)))))));
 }
 async function openLog(id) {
-  S.logJob = id; S.logOffset = 0; $('#logBody').replaceChildren(); $('#logDialog').showModal(); await pollLog();
+  S.logJob = id; S.logOffset = 0; $('#logBody').replaceChildren();
+  const ta = $('#replyForm').elements.text; ta.value = ''; ta.classList.remove('draft'); bindDraft(ta, draft(`reply:${id}`, `Reply to job ${id}`, 'logDialog'));
+  $('#logDialog').showModal(); await pollLog();
 }
 async function pollLog() {
   if (!S.logJob || !$('#logDialog').open) return;
@@ -1025,10 +1100,10 @@ async function pollLog() {
   } catch (e) { toast(e.message, true); }
   clearTimeout(pollLog.t); pollLog.t = setTimeout(pollLog, 2500);
 }
-$('#logClose').onclick = () => { $('#logDialog').close(); S.logJob = null; };
+$('#logClose').onclick = guardDialog('logDialog', () => { S.logJob = null; });
 $('#replyForm').addEventListener('submit', async (e) => {
   e.preventDefault(); const text = new FormData(e.target).get('text'); if (!text) return;
-  try { await api(`jobs/${S.logJob}/reply`, { text }); e.target.reset(); toast('Reply sent; the worker resumes'); refresh(true); } catch (err) { toast(err.message, true); }
+  try { await api(`jobs/${S.logJob}/reply`, { text }); e.target.reset(); draftSaved(e.target.elements.text); toast('Reply sent; the worker resumes'); refresh(true); } catch (err) { toast(err.message, true); }
 });
 
 // ---------- refresh loop ----------
@@ -1037,6 +1112,7 @@ $('#stopServer').onclick = async () => {
   const r = info.running || [];
   const jobsNote = r.length ? `\n\n${r.length} job(s) running (${r.map((j) => `#${j.id} ${j.type}${j.branch ? ` on ${j.branch}` : ''}`).join(', ')}) keep running and report back; queued jobs and autopilot wait until the server is started again.` : '\n\nNo job is running.';
   if (!confirm(`Stop the bpt server?${jobsNote}`)) return;
+  if (!leaveDrafts([...DRAFTS.values()], 'Stopping the server (this page closes)')) return;
   try { await apiCall('server/stop', {}); } catch (e) { toast(e.message, true); return; }
   S.stopped = true;
   document.body.replaceChildren(h('main', {}, h('div', { class: 'empty' }, h('h1', {}, 'The bpt server is stopped'),

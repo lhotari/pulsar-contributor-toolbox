@@ -22,7 +22,7 @@
 <dialog id="newDialog">
   <form method="dialog" id="newForm">
     <h2>New backport session</h2>
-    <label>Session id <input name="id" required pattern="[a-z0-9][a-z0-9._-]{2,60}" placeholder="2026-11-24-backports"></label>
+    <label>Session id <input name="id" required pattern="[a-z0-9][a-z0-9._\-]{2,60}" placeholder="2026-11-24-backports"></label>
     <label>Continue after session <select name="after" id="newAfter"><option value="">— none: give the starting point —</option></select></label>
     <p class="muted small" id="newAfterNote">Starts after the last master commit the chosen session evaluated, with its branches (a release that is already tagged moves to the next patch version).</p>
     <label>Title <input name="title" placeholder="Backports for 4.2.6 and 4.0.15"></label>
