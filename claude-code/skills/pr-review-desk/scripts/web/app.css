@@ -219,3 +219,8 @@ pre.effective { max-height: 520px; margin: 3px 0 0; }
 @keyframes spin { to { transform: rotate(360deg); } }
 input.wide { width: 100%; box-sizing: border-box; margin: 4px 0; }
 .small.bad { color: var(--bad); }
+/* Text kept as an unsaved draft in this browser (app.js bindDraft) */
+textarea.drafted, input.drafted { border-color: var(--warn); box-shadow: inset 3px 0 0 var(--warn); }
+.draftsPanel { border: 1px solid var(--warn); background: var(--warn-bg); }
+.draftsPanel ul { margin: 6px 0 0; padding-left: 18px; }
+.draftsPanel li { margin: 3px 0; }

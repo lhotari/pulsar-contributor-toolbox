@@ -9,7 +9,7 @@ function h(tag, attrs = {}, ...kids) {
     if (k === 'class') el.className = v;
     else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else if (k === 'html') el.innerHTML = v;  // only for md() output
-    else if (k === 'value') el.value = v;
+    else if (k === 'value') { if ('defaultValue' in el && el.tagName !== 'OPTION') el.defaultValue = v; el.value = v; }  // defaultValue: the leave guard compares against it
     else if (v === true) el.setAttribute(k, '');
     else el.setAttribute(k, v);
   }
@@ -55,6 +55,72 @@ async function run(label, fn) {
   try { const r = await fn(); if (label) toast(label); return r; } catch (e) { toast(e.message, true); throw e; }
 }
 
+// --- drafts: text you typed survives re-renders, tab and view switches and reloads until it is saved or discarded ---
+// Every text field whose content is not saved to the server as you type is bound to a draft key (bindDraft). The
+// drafts live in localStorage (read and written whole each time, so two open tabs do not overwrite each other's
+// keys) and expire after 30 days. A field with no draft key that holds unsaved text makes leaving the view ask first.
+const DRAFTS_KEY = 'prd-drafts'; const DRAFT_TTL_MS = 30 * 86400000;
+function loadDrafts() {
+  let all = {};
+  try { all = JSON.parse(storage(DRAFTS_KEY) || '{}') || {}; } catch { all = {}; }
+  const now = Date.now();
+  for (const [k, d] of Object.entries(all)) if (!d || typeof d.v !== 'string' || now - Date.parse(d.at) > DRAFT_TTL_MS) delete all[k];
+  return all;
+}
+const storeDrafts = (all) => storage(DRAFTS_KEY, Object.keys(all).length ? JSON.stringify(all) : null);
+const draft = {
+  get: (key) => loadDrafts()[key] || null,
+  set(key, v, base, meta) { const all = loadDrafts(); all[key] = { v, base, meta, at: new Date().toISOString() }; storeDrafts(all); },
+  drop(...keys) { const all = loadDrafts(); let n = 0; for (const k of keys) if (k in all) { delete all[k]; n++; } if (n) storeDrafts(all); },
+  keys: (prefix) => Object.keys(loadDrafts()).filter((k) => k.startsWith(prefix)),
+};
+/** Draft keys of the PR page are prefixed with the PR. */
+const prKey = (repo = S.pr?.pr.repo, number = S.pr?.pr.number) => `pr:${repo}#${number}`;
+/**
+ * Bind a text field to a draft: it shows the draft (else `original`), every keystroke is kept, and the draft goes
+ * away when the text is back to `original`. `meta.label` names the field in the "Unsaved text" list of the PR page;
+ * `meta.tab` (and `newAt` / `issueFor`) say how to show it again.
+ */
+function bindDraft(el, key, original = '', meta = null) {
+  const orig = original ?? '';
+  const d = draft.get(key);
+  el.value = d ? d.v : orig;
+  el.dataset.draft = key;
+  el.classList.toggle('drafted', !!d);
+  if (d) el.title = `Unsaved draft from ${ago(d.at)}, kept in this browser until you save or discard it`;
+  S.shownDrafts?.add(key);
+  el.addEventListener('input', () => {
+    const dirty = el.value !== orig;
+    if (dirty) draft.set(key, el.value, orig, meta); else draft.drop(key);
+    el.classList.toggle('drafted', dirty);
+  });
+  return el;
+}
+/** Focus a drafted field when the click that opened it asked for that (S.focus), not on every re-render. */
+function focusIfAsked(el) {
+  if (S.focus && S.focus === el.dataset.draft) { S.focus = null; setTimeout(() => el.focus(), 0); }
+}
+/** A note under an editor restored from a draft whose original text changed since the draft was started. */
+function draftConflict(key, original) {
+  const d = draft.get(key);
+  return d && d.base !== undefined && d.base !== (original ?? '')
+    ? h('div', { class: 'warnings small' }, `This text changed since you started your unsaved draft (${ago(d.at)}). Saving replaces it with your draft; Cancel keeps the new text.`) : null;
+}
+
+/** Text fields in the view with typed text that is neither saved nor kept as a draft. */
+function unsavedFields() {
+  return [...document.querySelectorAll('#main textarea, #main input:not([type]), #main input[type=text]')]
+    .filter((el) => !el.dataset.draft && !el.disabled && el.value !== el.defaultValue);
+}
+/** True when the view may be left: nothing would be lost, or the user agreed to lose it. */
+function confirmLeave() {
+  const lost = unsavedFields();
+  if (!lost.length) return true;
+  const names = lost.map((el) => `• ${el.placeholder || el.closest('label')?.textContent?.trim().slice(0, 60) || el.name || 'a text field'}: "${firstLine(el.value).slice(0, 60)}"`);
+  return confirm(`${lost.length} field(s) have changes that are not saved and would be reset:\n\n${names.join('\n')}\n\nLeave anyway?`);
+}
+window.addEventListener('beforeunload', (e) => { if (unsavedFields().length) e.preventDefault(); });
+
 // --- markdown, escaped first ---
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 function inline(s) {
@@ -98,7 +164,7 @@ function md(text) {
 
 // --- app state ---
 const S = { sort: { key: 'score', dir: 'desc' }, state: null, repo: storage('prd-repo') || '', lane: storage('prd-lane') || 'check', filter: '', pr: null, diff: null, tab: 'review',
-  editing: new Set(), sel: null, newAt: null, openReasons: new Set(), submitting: new Map() };
+  editing: new Set(), sel: null, newAt: null, openReasons: new Set(), submitting: new Map(), shownDrafts: null, focus: null };
 // Submissions run in the background (staging, GitHub's submit, replies, a re-read): the UI goes straight back to
 // the lane and shows them here, on the row and on the PR page until they finish.
 const subKey = (repo, number) => `${repo}#${number}`;
@@ -167,8 +233,14 @@ function route() {
   if (p[0] === 'lane' && p[1]) { S.lane = p[1]; S.laneChosen = true; storage('prd-lane', S.lane); }
   return showBoard();
 }
-window.addEventListener('hashchange', route);
-$('#repoPick').addEventListener('change', (e) => { S.repo = e.target.value; storage('prd-repo', S.repo); refreshState().then(route); });
+// Leaving a view with unsaved text that has no draft asks first; "stay" puts the old address back without a route.
+let shownHash = location.hash;
+window.addEventListener('hashchange', () => {
+  if (!confirmLeave()) { history.replaceState(null, '', shownHash); return; }
+  shownHash = location.hash;
+  route();
+});
+$('#repoPick').addEventListener('change', (e) => { if (!confirmLeave()) { e.target.value = S.repo; return; } S.repo = e.target.value; storage('prd-repo', S.repo); refreshState().then(route); });
 $('#autopilot').addEventListener('change', (e) => run(e.target.checked ? 'Autopilot on: AI reviews are queued by the rules (nothing posts)' : 'Autopilot off',
   () => action('repo', { slug: S.repo, autopilot: e.target.checked })).then(refreshState));
 $('#syncBtn').addEventListener('click', () => {
@@ -401,6 +473,7 @@ function renderRows() {
   const rows = $('#rows'); if (!rows) return;
   if (!list.length) { rows.replaceChildren(h('div', { class: 'empty' }, 'Nothing here.')); return; }
   const showRepo = !S.repo;
+  const withDrafts = new Set(Object.entries(loadDrafts()).filter(([k, d]) => k.startsWith('pr:') && d.meta?.label).map(([k]) => k.split(':')[1]));
   rows.replaceChildren(h('table', {},
     h('thead', {}, h('tr', {}, sortTh('number', 'PR'), sortTh('title', 'Title'), sortTh('score', 'Score', 'right'), sortTh('size', 'Size', 'hideS'),
       sortTh('ci', 'CI', 'hideS'), sortTh('gate', 'Security'), sortTh('me', 'Me', 'hideS'), sortTh('review', 'Review'), S.lane === 'parked' ? sortTh('parked', 'Why parked') : null, h('th', {}, ''))),
@@ -426,6 +499,7 @@ function renderRows() {
         h('td', { class: 'hideS small' }, it.myLast ? [chip(it.myLast.state.toLowerCase().replace('_', ' '), it.myLast.state), h('div', { class: 'muted' }, ago(it.myLast.at))] : '',
           it.followUp?.length ? h('ul', { class: 'why' }, it.followUp.map((r) => h('li', {}, r))) : null),
         h('td', { class: 'small' }, S.submitting.has(key) ? h('div', {}, chip('submitting…', 'running')) : null,
+          withDrafts.has(key) ? h('div', {}, chip('unsaved text', 'warn', 'Text you typed on the PR page and did not save yet; it is kept in this browser')) : null,
           it.job ? chip(`${it.job.type} ${it.job.status}`, it.job.status) : null,
           it.mergeable === 'CONFLICTING' ? h('div', {}, chip('merge conflicts', 'bad', 'The PR conflicts with its base branch; resolve from the PR page')) : null,
           it.mergeBlock ? h('div', {}, chip(`${it.mergeBlock.open} open thread(s) block merge`, 'warn', 'GitHub requires every conversation to be resolved before merging'),
@@ -444,7 +518,12 @@ let prTimer = null;
 async function showPr(repo, number, tab) {
   if (tab) S.tab = tab;
   const fresh = !S.pr || S.pr.pr.repo !== repo || S.pr.pr.number !== number;
-  if (fresh) { S.sel = null; S.newAt = null; S.editing.clear(); $('#main').replaceChildren(h('div', { class: 'empty' }, 'Loading…')); }
+  if (fresh) {
+    S.sel = null; S.newAt = null; S.issueFor = null; S.editing.clear(); $('#main').replaceChildren(h('div', { class: 'empty' }, 'Loading…'));
+    // Reopen the newest unsaved new comment where it was started (any others are listed under "Unsaved text").
+    const newest = draft.keys(`${prKey(repo, number)}:new:`).map((k) => draft.get(k)).filter((d) => d?.meta?.newAt).sort((a, b) => b.at.localeCompare(a.at))[0];
+    if (newest) S.newAt = newest.meta.newAt;
+  }
   // The user may navigate away while a request is in flight (a submit takes seconds): then nothing here may
   // touch the page or S.pr, which by then belongs to another view.
   const stillHere = () => onPrRoute(repo, number);
@@ -479,6 +558,10 @@ const reloadPr = () => {
 function renderPr() {
   const { pr, item, review } = S.pr;
   const scrollY = window.scrollY;
+  // Keep the caret in the field being typed in when the page is rebuilt under it.
+  const act = document.activeElement; const focusKey = act?.dataset?.draft;
+  const caret = focusKey && typeof act.selectionStart === 'number' ? [act.selectionStart, act.selectionEnd] : null;
+  S.shownDrafts = new Set();
   const head = h('div', { class: 'panel' },
     h('div', { class: 'prHead' },
       h('div', {},
@@ -495,10 +578,36 @@ function renderPr() {
       ext(pr.url, h('button', {}, 'PR on GitHub ↗')), ext(`${pr.url}/files`, h('button', {}, 'Files ↗')))));
   const tabs = h('nav', { class: 'tabs' }, [['review', `Review${review ? ` (${review.comments.filter((c) => c.include && c.state !== 'removed').length})` : ''}`], ['diff', `Diff (${S.diff?.files.length ?? '?'} files)`],
     ['threads', `Threads (${(pr.analysis?.openThreads || []).length})`], ['description', 'Description']]
-    .map(([id, label]) => h('button', { class: S.tab === id ? 'on' : '', onclick: () => { S.tab = id; renderPr(); } }, label)));
+    .map(([id, label]) => h('button', { class: S.tab === id ? 'on' : '', onclick: () => { if (S.tab !== id && !confirmLeave()) return; S.tab = id; renderPr(); } }, label)));
   const body = h('div', {}, S.tab === 'diff' ? renderDiff() : S.tab === 'threads' ? renderThreads() : S.tab === 'description' ? h('div', { class: 'panel' }, md(pr.body || '_No description._')) : renderReview());
-  $('#main').replaceChildren(head, h('div', { class: 'cols' }, h('div', {}, tabs, body), h('aside', { class: 'side' }, renderSide())));
+  const side = renderSide();
+  $('#main').replaceChildren(head, h('div', { class: 'cols' }, h('div', {}, hiddenDrafts(), tabs, body), h('aside', { class: 'side' }, side)));
+  S.shownDrafts = null;
   window.scrollTo(0, scrollY);
+  const again = focusKey && document.querySelector(`[data-draft="${CSS.escape(focusKey)}"]`);
+  if (again) { again.focus({ preventScroll: true }); if (caret) again.setSelectionRange(...caret); }
+}
+
+/** Unsaved text of this PR that the current tab does not show (another tab, a closed editor, a comment that is gone). */
+function hiddenDrafts() {
+  const shown = S.shownDrafts;
+  const keys = draft.keys(`${prKey()}:`).filter((k) => !shown.has(k));
+  const items = keys.map((k) => [k, draft.get(k)]).filter(([, d]) => d?.meta?.label);
+  if (!items.length) return null;
+  const open = (k, m) => {
+    if (m.newAt) S.newAt = m.newAt;
+    if (m.issueFor) S.issueFor = m.issueFor;
+    if (m.edit) S.editing.add(m.edit);
+    S.focus = k; S.tab = m.tab || S.tab; renderPr();
+    document.querySelector(`[data-draft="${CSS.escape(k)}"]`)?.scrollIntoView({ block: 'center' });
+  };
+  return h('div', { class: 'panel draftsPanel' }, h('strong', {}, `Unsaved text on this PR (${items.length})`),
+    h('span', { class: 'small muted' }, ' kept in this browser until you save or discard it'),
+    h('ul', { class: 'small' }, items.map(([k, d]) => h('li', {}, h('span', {}, `${d.meta.label}${d.meta.tab ? ` (${d.meta.tab} tab)` : ''}: `),
+      h('span', { class: 'muted' }, `"${firstLine(d.v).slice(0, 100)}" · ${ago(d.at)} `),
+      d.meta.tab ? h('button', { class: 'small', onclick: () => open(k, d.meta) }, 'Show') : null, ' ',
+      h('button', { class: 'small ghost', onclick: () => navigator.clipboard?.writeText(d.v).then(() => toast('Copied')) }, 'Copy'), ' ',
+      h('button', { class: 'small ghost danger', onclick: () => { if (confirm('Discard this unsaved text?')) { draft.drop(k); renderPr(); } } }, 'Discard')))));
 }
 
 function renderSide() {
@@ -525,30 +634,36 @@ function renderSide() {
   out.push(sec);
   // AI work
   const active = jobs.find((j) => ['queued', 'running', 'waiting'].includes(j.status));
-  const instr = h('textarea', { rows: 2, placeholder: 'Optional instructions or a question for Claude…' });
+  const instrKey = `${prKey()}:instr`;
+  const instr = bindDraft(h('textarea', { rows: 2, placeholder: 'Optional instructions or a question for Claude…' }), instrKey, '', { label: 'Instructions for Claude' });
+  const sent = (label, fn) => run(label, fn).then(() => draft.drop(instrKey)).then(reloadPr);
   const isSec = bad;
   const ai = h('div', { class: 'panel' }, h('h2', {}, 'Claude Code'),
     active ? h('div', { class: 'small' }, chip(`${active.type} ${active.status}`, active.status), ' ', h('button', { class: 'small ghost', onclick: () => openLog(active.id) }, 'Log'),
       ' ', h('button', { class: 'small ghost', onclick: () => run('Cancelled', () => action('cancel-job', { job: active.id })).then(reloadPr) }, 'Cancel'),
       active.status === 'waiting' ? h('div', { style: 'margin-top:6px' }, h('p', {}, h('strong', {}, 'The worker asks: '), active.result?.question || ''),
-        (() => { const t = h('textarea', { rows: 3, placeholder: 'Your answer (the worker session resumes with it)' }); return h('div', {}, t,
-          h('button', { class: 'small primary', onclick: () => run('Sent', () => action('reply-job', { job: active.id, text: t.value })).then(reloadPr) }, 'Send answer')); })()) : null) : null,
+        (() => { const k = `${prKey()}:answer:${active.id}`;
+          const t = bindDraft(h('textarea', { rows: 3, placeholder: 'Your answer (the worker session resumes with it)' }), k, '', { label: 'Answer to the worker' }); return h('div', {}, t,
+          h('button', { class: 'small primary', onclick: () => run('Sent', () => action('reply-job', { job: active.id, text: t.value })).then(() => draft.drop(k)).then(reloadPr) }, 'Send answer')); })()) : null) : null,
     instr,
     h('div', { class: 'actions', style: 'margin-top:6px' },
       h('button', { class: 'small primary', disabled: isSec && !S.pr.execAllowed ? null : null, title: isSec ? 'Security hold: the worker reviews statically, nothing runs' : null,
-        onclick: () => run('Queued', () => action('review', { repo: pr.repo, number: pr.number, instructions: instr.value || null })).then(reloadPr) },
+        onclick: () => sent('Queued', () => action('review', { repo: pr.repo, number: pr.number, instructions: instr.value || null })) },
       pr.analysis?.myLastReview ? 'Re-review' : 'AI review'),
       S.pr.review && S.pr.review.status !== 'submitted' ? h('button', { class: 'small', onclick: () => { if (!instr.value.trim()) return toast('Say what to change', true);
-        run('Queued', () => action('revise', { repo: pr.repo, number: pr.number, instructions: instr.value })).then(reloadPr); } }, 'Revise draft') : null,
+        sent('Queued', () => action('revise', { repo: pr.repo, number: pr.number, instructions: instr.value })); } }, 'Revise draft') : null,
       h('button', { class: 'small', onclick: () => { if (!instr.value.trim()) return toast('Type the question first', true);
-        run('Asked', () => action('ask', { repo: pr.repo, number: pr.number, instructions: instr.value })).then(reloadPr); } }, 'Ask')),
+        sent('Asked', () => action('ask', { repo: pr.repo, number: pr.number, instructions: instr.value })); } }, 'Ask')),
     jobs.filter((j) => j.type === 'ask' && j.status === 'done' && j.result?.summary).slice(0, 3).map((j) =>
       h('div', { class: 'card' }, h('div', { class: 'cardHead' }, `Answer (job ${j.id}, ${ago(j.finished_at)})`), h('div', { class: 'cardBody' }, md(j.result.summary)))));
   out.push(ai);
   out.push(renderBranch(bad));
   // triage
-  const note = h('textarea', { rows: 2, placeholder: 'Private note (never posted)', value: item.note || '',
-    onblur: (e) => { if ((e.target.value || null) !== (item.note || null)) action('note', { repo: pr.repo, number: pr.number, note: e.target.value }).then(() => toast('Note saved')); } });
+  // Saved when the field loses focus; the draft covers the time until then (and a failed save).
+  const noteKey = `${prKey()}:note`;
+  const note = bindDraft(h('textarea', { rows: 2, placeholder: 'Private note (never posted)',
+    onblur: (e) => { const v = e.target.value; if ((v || null) !== (item.note || null)) action('note', { repo: pr.repo, number: pr.number, note: v }).then(() => { item.note = v; draft.drop(noteKey); toast('Note saved'); }).catch((err) => toast(`Note not saved: ${err.message}`, true)); } }),
+  noteKey, item.note || '', { label: 'Private note' });
   const hold = (hv, days, until) => run(hv ? `Marked ${hv}` : 'Back in triage', () => action('hold', { repo: pr.repo, number: pr.number, hold: hv, days, until })).then(reloadPr);
   out.push(h('div', { class: 'panel' }, h('h2', {}, `Triage · score ${item.score}`), h('ul', { class: 'reasons' }, item.reasons.map((r) => h('li', {}, r))),
     h('div', { class: 'actions', style: 'margin:8px 0' }, item.hold ? h('span', { class: 'small' }, chip(item.hold, 'warn'), item.hold_until ? ` until ${when(item.hold_until)}` : item.hold_mark ? ' until new activity' : '', ' ',
@@ -662,7 +777,10 @@ function locLabel(c) {
 
 function commentCard(c, { inDiff = false } = {}) {
   const rv = S.pr.review; const editable = rv && rv.status !== 'submitted' && c.state !== 'posted';
-  const editing = S.editing.has(c.id);
+  const editKey = `${prKey()}:comment:${c.id}`;
+  if (editable && draft.get(editKey)) S.editing.add(c.id);  // an unsaved edit reopens its editor
+  const editing = editable && S.editing.has(c.id);
+  const stopEditing = () => { draft.drop(editKey); S.editing.delete(c.id); };
   const thread = c.kind === 'reply' ? (S.pr.pr.analysis?.threads || []).find((t) => t.id === c.thread_id) : null;
   const toggle = h('input', { type: 'checkbox', checked: !!c.include, disabled: !editable || (!!c.anchor_error && !c.include),
     title: c.anchor_error || 'include in the review', onchange: (e) => run(null, () => action('comment-update', { id: c.id, patch: { include: e.target.checked } })).then(reloadPr) });
@@ -674,19 +792,23 @@ function commentCard(c, { inDiff = false } = {}) {
     h('span', { class: 'grow' }), c.gh_url ? ext(c.gh_url, 'GitHub ↗') : null];
   const body = editing
     ? (() => {
-      const t = h('textarea', { rows: Math.min(24, Math.max(5, c.body.split('\n').length + 2)), value: c.body,
-        onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save(); if (e.key === 'Escape') { S.editing.delete(c.id); renderPr(); } } });
+      const cancel = () => { if (t.value !== c.body && !confirm('Discard your changes to this comment?')) return; stopEditing(); renderPr(); };
+      const t = bindDraft(h('textarea', { rows: Math.min(24, Math.max(5, c.body.split('\n').length + 2)),
+        onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save(); if (e.key === 'Escape') cancel(); } }),
+      editKey, c.body, { label: `Edit of the comment on ${locLabel(c)}`, tab: 'review', edit: c.id });
       const save = () => run(c.state === 'staged' ? 'Saved (and updated on GitHub)' : 'Saved', () => action('comment-update', { id: c.id, patch: { body: t.value } }))
-        .then(() => { S.editing.delete(c.id); reloadPr(); });
-      setTimeout(() => t.focus(), 0);
-      return h('div', {}, t, h('div', { class: 'editRow' }, h('button', { class: 'small primary', onclick: save }, 'Save (⌘↩)'),
-        h('button', { class: 'small ghost', onclick: () => { S.editing.delete(c.id); renderPr(); } }, 'Cancel'),
-        c.body_ai && c.body_ai !== c.body ? h('button', { class: 'small ghost', onclick: () => { t.value = c.body_ai; } }, 'Restore AI text') : null));
+        .then(() => { stopEditing(); reloadPr(); });
+      focusIfAsked(t);
+      return h('div', {}, draftConflict(editKey, c.body), t, h('div', { class: 'editRow' }, h('button', { class: 'small primary', onclick: save }, 'Save (⌘↩)'),
+        h('button', { class: 'small ghost', onclick: cancel }, 'Cancel'),
+        c.body_ai && c.body_ai !== c.body ? h('button', { class: 'small ghost', onclick: () => { t.value = c.body_ai; t.dispatchEvent(new Event('input')); } }, 'Restore AI text') : null));
     })()
     : md(c.body);
   const aimeta = [c.meta.confidence ? `confidence ${c.meta.confidence}` : null, c.meta.agreement, c.meta.crossValidation, c.meta.assessment ? `assessment ${c.meta.assessment}` : null]
     .filter(Boolean).join(' · ');
-  const reviseInput = h('input', { placeholder: 'Ask Claude to change this comment…', style: 'flex:1; min-width:180px' });
+  const reviseKey = `${prKey()}:revise:${c.id}`;
+  const reviseInput = bindDraft(h('input', { placeholder: 'Ask Claude to change this comment…', style: 'flex:1; min-width:180px' }), reviseKey, '',
+    { label: `Change request for the comment on ${locLabel(c)}`, tab: 'review' });
   return h('div', { class: `card ${c.include ? '' : 'off'} ${S.sel === c.id ? 'sel' : ''}`, id: inDiff ? `c${c.id}` : `rc${c.id}` },
     h('div', { class: 'cardHead' }, headBits),
     !inDiff ? snippet(c) : null,
@@ -699,11 +821,12 @@ function commentCard(c, { inDiff = false } = {}) {
       c.error ? h('div', { class: 'warnings' }, `GitHub said: ${c.error}`) : null,
       body),
     editable && !editing ? h('div', { class: 'cardFoot' },
-      h('button', { class: 'small', onclick: () => { S.editing.add(c.id); renderPr(); } }, 'Edit'),
+      h('button', { class: 'small', onclick: () => { S.editing.add(c.id); S.focus = editKey; renderPr(); } }, 'Edit'),
       c.kind === 'reply' ? h('label', { class: 'toggle small' }, h('input', { type: 'checkbox', checked: !!c.resolve,
         onchange: (e) => run(null, () => action('comment-update', { id: c.id, patch: { resolve: e.target.checked } })).then(reloadPr) }), 'resolve after submit') : null,
       reviseInput, h('button', { class: 'small', onclick: () => { if (!reviseInput.value.trim()) return;
-        run('Queued a revision', () => action('revise', { repo: S.pr.pr.repo, number: S.pr.pr.number, instructions: `Comment ${c.id}: ${reviseInput.value}`, scope: [c.id] })).then(reloadPr); } }, 'Revise'),
+        run('Queued a revision', () => action('revise', { repo: S.pr.pr.repo, number: S.pr.pr.number, instructions: `Comment ${c.id}: ${reviseInput.value}`, scope: [c.id] }))
+          .then(() => draft.drop(reviseKey)).then(reloadPr); } }, 'Revise'),
       h('button', { class: 'small ghost danger', onclick: () => { if (confirm(c.source === 'ai' ? 'Exclude this comment?' : 'Delete this comment?')) run('Removed', () => action('comment-remove', { id: c.id })).then(reloadPr); } },
         c.source === 'ai' ? 'Drop' : 'Delete')) : null);
 }
@@ -721,14 +844,18 @@ function renderReview() {
   const order = { inline: 0, file: 0, reply: 1, issue: 2 };
   cs.sort((a, b) => order[a.kind] - order[b.kind] || String(a.path).localeCompare(String(b.path)) || (a.line || 0) - (b.line || 0) || a.seq - b.seq);
   const warnings = review.meta.warnings || [];
-  const bodyEditing = S.editing.has('body');
+  const bodyKey = `${prKey()}:body:${review.id}`;
+  if (editable && draft.get(bodyKey)) S.editing.add('body');  // an unsaved edit reopens its editor
+  const bodyEditing = editable && S.editing.has('body');
   const bodyBox = bodyEditing ? (() => {
-    const t = h('textarea', { rows: 10, value: review.body });
-    const save = () => run('Saved', () => action('body', { review: review.id, body: t.value })).then(() => { S.editing.delete('body'); reloadPr(); });
-    t.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save(); });
-    setTimeout(() => t.focus(), 0);
-    return h('div', {}, t, h('div', { class: 'editRow' }, h('button', { class: 'small primary', onclick: save }, 'Save (⌘↩)'), h('button', { class: 'small ghost', onclick: () => { S.editing.delete('body'); renderPr(); } }, 'Cancel')));
-  })() : h('div', {}, review.body ? md(review.body) : h('p', { class: 'muted' }, 'No review body.'), editable ? h('button', { class: 'small', onclick: () => { S.editing.add('body'); renderPr(); } }, 'Edit body') : null);
+    const t = bindDraft(h('textarea', { rows: 10 }), bodyKey, review.body || '', { label: 'Edit of the review body', tab: 'review', edit: 'body' });
+    const done = () => { draft.drop(bodyKey); S.editing.delete('body'); };
+    const save = () => run('Saved', () => action('body', { review: review.id, body: t.value })).then(() => { done(); reloadPr(); });
+    const cancel = () => { if (t.value !== (review.body || '') && !confirm('Discard your changes to the review body?')) return; done(); renderPr(); };
+    t.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save(); if (e.key === 'Escape') cancel(); });
+    focusIfAsked(t);
+    return h('div', {}, draftConflict(bodyKey, review.body || ''), t, h('div', { class: 'editRow' }, h('button', { class: 'small primary', onclick: save }, 'Save (⌘↩)'), h('button', { class: 'small ghost', onclick: cancel }, 'Cancel')));
+  })() : h('div', {}, review.body ? md(review.body) : h('p', { class: 'muted' }, 'No review body.'), editable ? h('button', { class: 'small', onclick: () => { S.editing.add('body'); S.focus = bodyKey; renderPr(); } }, 'Edit body') : null);
   const m = review.meta;
   const staleBox = review.stale?.length && review.status !== 'submitted' ? h('div', { class: 'staleBox' },
     h('strong', {}, 'Submitting is blocked: this draft is out of date.'),
@@ -786,7 +913,10 @@ function openSubmit() {
   const { review, pr } = S.pr; const d = $('#submitDialog'); const f = $('#submitForm');
   const rec = review.recommended_event || 'COMMENT';
   f.event.value = rec === 'APPROVE' ? 'COMMENT' : rec;
-  f.body.value = review.body;
+  // The same draft as the review body editor: closing the dialog keeps what was typed (it reopens the editor).
+  const bodyKey = `${prKey()}:body:${review.id}`; const orig = review.body || '';
+  f.body.value = draft.get(bodyKey)?.v ?? orig;
+  f.body.oninput = () => { if (f.body.value !== orig) draft.set(bodyKey, f.body.value, orig, { label: 'Edit of the review body', tab: 'review', edit: 'body' }); else draft.drop(bodyKey); };
   const inc = review.comments.filter((c) => c.include && c.state !== 'removed' && !c.anchor_error);
   $('#submitSummary').replaceChildren(...[h('p', {}, `${inc.length} comment(s): ${inc.filter((c) => c.kind === 'inline' || c.kind === 'file').length} on code, ${inc.filter((c) => c.kind === 'reply').length} thread replies, ${inc.filter((c) => c.kind === 'issue').length} conversation replies.`,
     review.status === 'staged' ? ' Comments added on GitHub to the pending review are included.' : ' They are staged and submitted in one go.'),
@@ -835,6 +965,7 @@ function openSubmit() {
     if (onPrRoute(pr.repo, pr.number)) location.hash = `#/lane/${S.lane}`;
     action('submit', { review: review.id, event: f.event.value, body: f.body.value,
       ci: { approveRuns: !!ciOpts.approveRuns?.checked, updateBranch: !!ciOpts.updateBranch?.checked } })
+      .then((r) => { draft.drop(bodyKey); return r; })
       .then((r) => toast(r.submittedOnGitHub ? `#${pr.number} had already been submitted on GitHub`
         : `#${pr.number}: review submitted (${r.event.toLowerCase().replace('_', ' ')})${r.ci?.updateBranch === 'requested' ? '; branch update requested, new runs get approved as they start' : ''}${r.ci?.approved?.length ? `; approved ${r.ci.approved.length} workflow run(s)` : ''}${r.errors?.length ? ` with follow-up errors: ${r.errors.join('; ')}` : ''}`,
       !!r.errors?.length, r.errors?.length ? prHref : null))
@@ -861,7 +992,7 @@ function renderDiff() {
   return h('div', {}, note, S.diff.sha !== pr.head_sha ? h('p', { class: 'warnings' }, `Showing the diff at ${S.diff.sha.slice(0, 10)}, the commit this review read. The PR head is ${pr.head_sha.slice(0, 10)}.`) : null,
     S.diff.files.map((f) => {
       const fileCs = at.get(`${f.path}|RIGHT|file`) || [];
-      const big = f.lines > 800 && !S.editing.has(`open:${f.path}`) && !cs.some((c) => c.path === f.path);
+      const big = f.lines > 800 && !S.editing.has(`open:${f.path}`) && !cs.some((c) => c.path === f.path) && S.newAt?.path !== f.path;
       const bodyEl = h('div', { class: 'diffBody' });
       if (!big) {
         for (const hk of f.hunks) {
@@ -872,9 +1003,8 @@ function renderDiff() {
             const pick = (sideClicked, e) => {
               if (!canComment) return;
               const s = sideClicked; const n = s === 'LEFT' ? l.oldNo : l.newNo; if (!n) return;
-              if (e.shiftKey && S.newAt && S.newAt.path === f.path && S.newAt.side === s) S.newAt = { ...S.newAt, start: Math.min(S.newAt.line, n), line: Math.max(S.newAt.line, n) };
-              else S.newAt = { path: f.path, side: s, line: n, start: null };
-              renderPr();
+              if (e.shiftKey && S.newAt && !S.newAt.file && S.newAt.path === f.path && S.newAt.side === s) openNewComment({ ...S.newAt, start: Math.min(S.newAt.line, n), line: Math.max(S.newAt.line, n) }, { widen: true });
+              else openNewComment({ path: f.path, side: s, line: n, start: null });
             };
             const inSel = S.newAt && S.newAt.path === f.path && S.newAt.side === side && no >= (S.newAt.start || S.newAt.line) && no <= S.newAt.line;
             bodyEl.append(h('div', { class: `row ${inSel ? 'sel' : ''}` },
@@ -892,16 +1022,33 @@ function renderDiff() {
       }
       return h('div', { class: 'diff' },
         h('div', { class: 'diffHead' }, chip(f.status), h('span', {}, f.path), f.oldPath && f.oldPath !== f.path ? h('span', { class: 'muted' }, `← ${f.oldPath}`) : null, h('span', { class: 'grow' }),
-          canComment ? h('button', { class: 'small ghost', onclick: () => { S.newAt = { path: f.path, side: 'RIGHT', line: null, file: true }; renderPr(); } }, 'Comment on file') : null),
+          canComment ? h('button', { class: 'small ghost', onclick: () => openNewComment({ path: f.path, side: 'RIGHT', line: null, file: true }) }, 'Comment on file') : null),
         S.newAt?.file && S.newAt.path === f.path ? h('div', { class: 'inlineCards' }, newCommentBox()) : null,
         fileCs.length ? h('div', { class: 'inlineCards' }, fileCs.map((c) => commentCard(c, { inDiff: true }))) : null,
         bodyEl);
     }));
 }
 
+const newCommentKey = (a) => `${prKey()}:new:${a.path}|${a.side}|${a.file ? 'file' : `${a.start || ''}-${a.line}`}`;
+/** Open the new-comment box at `at`; a shift-click that widens the range takes the text typed so far along. */
+function openNewComment(at, { widen = false } = {}) {
+  const was = S.newAt;
+  S.newAt = at;
+  const key = newCommentKey(at);
+  if (widen && was) {
+    const d = draft.get(newCommentKey(was));
+    if (d && !draft.get(key)) { draft.drop(newCommentKey(was)); draft.set(key, d.v, '', { ...d.meta, newAt: { ...at } }); }
+  }
+  S.focus = key;
+  renderPr();
+}
+
 function newCommentBox() {
   const a = S.newAt;
-  const t = h('textarea', { rows: 5, placeholder: 'Your comment (markdown). ⌘↩ to add.' });
+  const where = `${a.path}${a.file ? ' (file)' : `:${a.start ? `${a.start}-` : ''}${a.line}${a.side === 'LEFT' ? ' (old)' : ''}`}`;
+  const key = newCommentKey(a);
+  const t = bindDraft(h('textarea', { rows: 5, placeholder: 'Your comment (markdown). ⌘↩ to add.' }), key, '', { label: `New comment on ${where}`, tab: 'diff', newAt: { ...a } });
+  const close = () => { draft.drop(key); S.newAt = null; S.editing.delete('new'); };
   const add = async () => {
     if (!t.value.trim()) return;
     await run('Added', async () => {
@@ -909,14 +1056,15 @@ function newCommentBox() {
       if (!rid) rid = (await action('start-manual', { repo: S.pr.pr.repo, number: S.pr.pr.number })).review;
       await action('comment-add', { review: rid, path: a.path, line: a.line, startLine: a.start, side: a.side, kind: a.file ? 'file' : 'inline', body: t.value });
     });
-    S.newAt = null; S.editing.delete('new'); reloadPr();
+    close(); reloadPr();
   };
+  const cancel = () => { if (t.value.trim() && !confirm('Discard this comment?')) return; close(); renderPr(); };
   t.addEventListener('focus', () => S.editing.add('new'));
-  t.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) add(); if (e.key === 'Escape') { S.newAt = null; S.editing.delete('new'); renderPr(); } });
-  setTimeout(() => t.focus(), 0);
-  return h('div', { class: 'card' }, h('div', { class: 'cardHead' }, `New comment on ${a.path}${a.file ? ' (file)' : `:${a.start ? `${a.start}-` : ''}${a.line}${a.side === 'LEFT' ? ' (old)' : ''}`}`),
+  t.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) add(); if (e.key === 'Escape') cancel(); });
+  focusIfAsked(t);
+  return h('div', { class: 'card' }, h('div', { class: 'cardHead' }, `New comment on ${where}`),
     h('div', { class: 'cardBody' }, t, h('div', { class: 'editRow' }, h('button', { class: 'small primary', onclick: add }, 'Add comment'),
-      h('button', { class: 'small ghost', onclick: () => { S.newAt = null; S.editing.delete('new'); renderPr(); } }, 'Cancel'))));
+      h('button', { class: 'small ghost', onclick: cancel }, 'Cancel'))));
 }
 
 // --- threads tab ---
@@ -963,14 +1111,26 @@ function renderThreadPlan() {
   const live = rows.filter((r) => ['proposed', 'failed'].includes(r.status));
   const save = (r, patch) => action('thread-action-update', { id: r.id, patch }).then(() => Object.assign(r, { ...patch.action ? { action: patch.action } : {},
     ...patch.reply !== undefined ? { reply: patch.reply } : {}, ...patch.issueTitle !== undefined ? { issue_title: patch.issueTitle } : {},
-    ...patch.issueBody !== undefined ? { issue_body: patch.issueBody } : {}, ...patch.include !== undefined ? { include: patch.include } : {} })).catch((e) => toast(e.message, true));
+    ...patch.issueBody !== undefined ? { issue_body: patch.issueBody } : {}, ...patch.include !== undefined ? { include: patch.include } : {} })).then(() => true)
+    .catch((e) => { toast(e.message, true); return false; });
   const editKey = (r) => `ta${r.id}`;
+  // Saved when a field loses focus; the draft covers the time until then (and a failed save).
+  const field = (r, el, val, key, label) => {
+    const dk = `${prKey()}:ta:${r.id}:${key}`;
+    if (!['proposed', 'failed'].includes(r.status)) { el.value = val || ''; return el; }
+    bindDraft(el, dk, val || '', { label: `${label} for the thread on ${r.path}:${r.line ?? ''}`, tab: 'threads' });
+    el.addEventListener('focus', () => S.editing.add(editKey(r)));
+    el.addEventListener('blur', () => {
+      S.editing.delete(editKey(r));
+      if ((el.value || '') !== (val || '')) save(r, { [key]: el.value }).then((ok) => { if (ok) draft.drop(dk); });
+    });
+    return el;
+  };
   const card = (r) => {
     const editable = ['proposed', 'failed'].includes(r.status);
     const sel = h('select', { class: 'small', disabled: editable ? null : true, onchange: (e) => save(r, { action: e.target.value }).then(renderPr) },
       ...Object.entries(ACTION_LABEL).map(([k, v]) => h('option', { value: k, selected: r.action === k ? true : null }, v)));
-    const text = (val, key, rowsN, ph) => h('textarea', { rows: rowsN, placeholder: ph, value: val || '', disabled: editable ? null : true,
-      onfocus: () => S.editing.add(editKey(r)), onblur: (e) => { S.editing.delete(editKey(r)); if ((e.target.value || '') !== (val || '')) save(r, { [key]: e.target.value }); } });
+    const text = (val, key, rowsN, ph) => field(r, h('textarea', { rows: rowsN, placeholder: ph, disabled: editable ? null : true }), val, key, key === 'reply' ? 'Reply' : 'Issue body');
     const mine = r.reviewer && r.reviewer === S.state?.login;
     return h('div', { class: 'card' },
       h('div', { class: 'cardHead' }, editable ? h('input', { type: 'checkbox', checked: r.include ? true : null, title: 'Apply this one', onchange: (e) => save(r, { include: e.target.checked }).then(renderPr) }) : null,
@@ -980,8 +1140,7 @@ function renderThreadPlan() {
       h('div', { class: 'cardBody' },
         r.evidence ? h('div', { class: 'small muted' }, md(r.evidence)) : null,
         h('div', { class: 'editRow' }, sel),
-        r.action === 'issue' ? [h('input', { type: 'text', class: 'wide', placeholder: 'Issue title', value: r.issue_title || '', disabled: editable ? null : true,
-          onfocus: () => S.editing.add(editKey(r)), onblur: (e) => { S.editing.delete(editKey(r)); if (e.target.value !== (r.issue_title || '')) save(r, { issueTitle: e.target.value }); } }),
+        r.action === 'issue' ? [field(r, h('input', { type: 'text', class: 'wide', placeholder: 'Issue title', disabled: editable ? null : true }), r.issue_title, 'issueTitle', 'Issue title'),
         text(r.issue_body, 'issueBody', 6, 'Issue body (a link back to the thread is added)')] : null,
         ['issue', 'nag', 'reply-resolve'].includes(r.action) ? text(r.reply, 'reply', 2, r.action === 'issue' ? 'Thread reply; {issue} becomes the issue reference' : 'Thread reply') : null,
         r.result?.issueUrl ? h('div', { class: 'small' }, 'Issue: ', ext(r.result.issueUrl, `#${r.result.issue}`)) : null,
@@ -995,32 +1154,42 @@ function renderThreadPlan() {
   rows.map(card));
 }
 
+const issueKeys = (threadId) => Object.fromEntries(['title', 'body', 'reply'].map((f) => [f, `${prKey()}:issue:${threadId}:${f}`]));
+/** The follow-up issue form is open for the thread: opened by a click, or holding unsaved text. */
+const issueOpen = (threadId) => S.issueFor === threadId || Object.values(issueKeys(threadId)).some((k) => draft.get(k));
+
 function issueForm(t) {
   const d = issueDraft(t);
-  const title = h('input', { type: 'text', class: 'wide', value: d.title, onfocus: () => S.editing.add('issue') });
-  const body = h('textarea', { rows: 8, value: d.body, onfocus: () => S.editing.add('issue') });
-  const reply = h('textarea', { rows: 2, value: d.reply, onfocus: () => S.editing.add('issue') });
-  const close = () => { S.issueFor = null; S.editing.delete('issue'); renderPr(); };
+  const k = issueKeys(t.id);
+  const meta = (what) => ({ label: `Follow-up issue ${what} for ${t.path}:${t.line ?? ''}`, tab: 'threads', issueFor: t.id });
+  const title = bindDraft(h('input', { type: 'text', class: 'wide', onfocus: () => S.editing.add('issue') }), k.title, d.title, meta('title'));
+  const body = bindDraft(h('textarea', { rows: 8, onfocus: () => S.editing.add('issue') }), k.body, d.body, meta('body'));
+  const reply = bindDraft(h('textarea', { rows: 2, onfocus: () => S.editing.add('issue') }), k.reply, d.reply, meta('reply'));
+  const forget = () => { draft.drop(k.title, k.body, k.reply); S.issueFor = null; S.editing.delete('issue'); };
+  const close = () => { if (draft.get(k.title) || draft.get(k.body) || draft.get(k.reply)) { if (!confirm('Discard your changes to this follow-up issue?')) return; } forget(); renderPr(); };
   return h('div', { class: 'card' }, h('div', { class: 'cardHead' }, `Follow-up issue for ${t.path}:${t.line ?? ''}`),
     h('div', { class: 'cardBody' }, h('label', { class: 'small muted' }, 'Title'), title, h('label', { class: 'small muted' }, 'Body (a link back to the thread is added)'), body,
       h('label', { class: 'small muted' }, 'Reply in the thread ({issue} becomes the issue reference); the thread is then resolved'), reply,
       h('div', { class: 'editRow' }, h('button', { class: 'small primary', onclick: async () => {
         if (!title.value.trim()) return toast('The issue needs a title', true);
         const { id } = await run(null, () => action('thread-action-add', { repo: S.pr.pr.repo, number: S.pr.pr.number, threadId: t.id, kind: 'issue', issueTitle: title.value, issueBody: body.value, reply: reply.value }));
-        S.issueFor = null; S.editing.delete('issue');
+        forget();  // it is saved as a thread action now (shown in the thread plan if applying it fails)
         await applyThreadActions([id], [{ path: t.path, line: t.line, action: 'issue', issue_title: title.value }]);
       } }, 'Create issue and resolve'), h('button', { class: 'small ghost', onclick: close }, 'Cancel'))));
 }
 
 // --- a change to the PR: commits on top of its head that address threads (any number) and/or free-text instructions ---
+// The ticked threads are kept like a draft, so they survive leaving the PR page too.
+const changeTicksKey = () => `${prKey()}:change:threads`;
 function changeSel() {
-  const k = `${S.pr.pr.repo}#${S.pr.pr.number}`;
-  if (S.chgFor !== k) { S.chgFor = k; S.chg = new Set(); S.chgText = ''; }
-  return S.chg;
+  try { return new Set(JSON.parse(draft.get(changeTicksKey())?.v || '[]')); } catch { return new Set(); }
+}
+function setChangeSel(sel) {
+  if (sel.size) draft.set(changeTicksKey(), JSON.stringify([...sel]), '[]'); else draft.drop(changeTicksKey());
 }
 function changeBox(t) {
   const sel = changeSel();
-  const cb = h('input', { type: 'checkbox', checked: sel.has(t.id) ? true : null, onchange: (e) => { if (e.target.checked) sel.add(t.id); else sel.delete(t.id); renderPr(); } });
+  const cb = h('input', { type: 'checkbox', checked: sel.has(t.id) ? true : null, onchange: (e) => { if (e.target.checked) sel.add(t.id); else sel.delete(t.id); setChangeSel(sel); renderPr(); } });
   return h('label', { class: 'small', title: 'Address this thread in a change you push to the PR branch (several threads can go in one batch)' }, cb, ' address in a change');
 }
 function diffPre(text) {
@@ -1034,13 +1203,14 @@ function renderChange() {
   const open = new Map((S.pr.openThreads || []).map((t) => [t.id, t]));
   const blocked = !S.pr.execAllowed ? 'The security gate is not clear for this head: clear it (after checking the diff) before anything from the PR is checked out.' : null;
   const form = () => {
-    const ta = h('textarea', { rows: 3, placeholder: 'What else to change (optional when threads are ticked): e.g. "Rename the flag to fooEnabled and update the docs"', oninput: (e) => { S.chgText = e.target.value; } });
-    ta.value = S.chgText || '';
+    const textKey = `${prKey()}:change:text`;
+    const ta = bindDraft(h('textarea', { rows: 3, placeholder: 'What else to change (optional when threads are ticked): e.g. "Rename the flag to fooEnabled and update the docs"' }),
+      textKey, '', { label: 'Instructions for a change', tab: 'threads' });
     const go = (manual) => async () => {
       const threadIds = [...sel].filter((id) => open.has(id));
       if (!threadIds.length && !ta.value.trim()) return toast('Tick at least one thread below, or write what to change', true);
       await run(manual ? 'Worktree ready' : 'Queued', () => action('change-prepare', { repo: pr.repo, number: pr.number, threadIds, instructions: ta.value, manual }));
-      S.chg = new Set(); S.chgText = ''; reloadPr();
+      draft.drop(textKey, changeTicksKey()); reloadPr();
     };
     return [h('p', { class: 'small muted' }, `New commits on top of the PR head, pushed to the PR branch as you after you review them. ${sel.size ? `${sel.size} thread(s) ticked.` : 'Tick the threads to address below.'}`),
       ta, h('div', { class: 'actions', style: 'margin-top:6px' },
@@ -1056,9 +1226,13 @@ function renderChange() {
   const c = live.result?.change; const stale = c && c.head !== pr.head_sha;
   const running = ['queued', 'running'].includes(live.status);
   const replies = (c?.replies || []).map((r) => ({ ...r }));
-  const save = () => action('change-replies', { job: live.id, replies }).catch((e) => toast(e.message, true));
+  const save = () => action('change-replies', { job: live.id, replies }).then(() => true).catch((e) => { toast(e.message, true); return false; });
   const replyRows = replies.map((r) => {
-    const ta = h('textarea', { rows: 2, onchange: (e) => { r.reply = e.target.value; save(); } }); ta.value = r.reply || '';
+    // Saved on change (when the field loses focus); the draft covers the time until then and a failed save.
+    const k = `${prKey()}:change-reply:${live.id}:${r.threadId}`;
+    const ta = bindDraft(h('textarea', { rows: 2, onchange: (e) => { r.reply = e.target.value; save().then((ok) => { if (ok) draft.drop(k); }); } }),
+      k, r.reply || '', { label: `Reply after the push in the thread on ${r.path}:${r.line ?? ''}`, tab: 'threads' });
+    if (ta.value !== (r.reply || '')) r.reply = ta.value;  // a restored draft is what the push posts
     return h('div', { class: 'card' }, h('div', { class: 'cardHead' }, h('span', { class: 'loc' }, `${r.path}:${r.line ?? ''}`), r.reviewer ? chip(r.reviewer === S.state?.login ? 'your thread' : `${r.reviewer}'s thread`, 'info') : null,
       h('span', { class: 'grow' }), r.url ? ext(r.url, 'GitHub ↗') : null),
     h('div', { class: 'cardBody' }, ta, h('div', { class: 'actions small' },
@@ -1081,7 +1255,9 @@ function renderChange() {
     toast(`Pushed ${res.pushed.slice(0, 10)} to ${res.to}${bad.length ? `; ${bad.length} thread(s) failed: ${bad.map((x) => x.error).join('; ')}` : ''}`, bad.length > 0);
     reloadPr();
   };
-  const ask = h('textarea', { rows: 2, placeholder: 'Ask Claude to change something in these commits (it continues in the same worktree)' });
+  const askKey = `${prKey()}:change-ask:${live.id}`;
+  const ask = bindDraft(h('textarea', { rows: 2, placeholder: 'Ask Claude to change something in these commits (it continues in the same worktree)' }), askKey, '',
+    { label: 'Request to Claude about the prepared change', tab: 'threads' });
   const threadsOf = (live.args.threadIds || []).map((id) => open.get(id)).filter(Boolean);
   return h('div', { class: 'panel' }, h('h2', {}, 'Prepared change'),
     h('div', { class: 'small' }, chip(`change ${live.status}`, live.status), ' ', h('button', { class: 'small ghost', onclick: () => openLog(live.id) }, 'Log'),
@@ -1106,7 +1282,7 @@ function renderChange() {
       h('button', { class: 'small ghost', disabled: running ? true : null, onclick: () => { if (confirm('Discard this change (its worktree and commits)?')) run('Discarded', () => action('change-discard', { job: live.id })).then(reloadPr); } }, 'Discard')),
     !running ? h('div', { class: 'editRow', style: 'margin-top:8px' }, ask, h('button', { class: 'small', onclick: async () => {
       if (!ask.value.trim()) return;
-      await run('Sent; Claude continues', () => action('reply-job', { job: live.id, text: ask.value })); reloadPr();
+      await run('Sent; Claude continues', () => action('reply-job', { job: live.id, text: ask.value })); draft.drop(askKey); reloadPr();
     } }, 'Ask Claude')) : null);
 }
 
@@ -1116,7 +1292,8 @@ function renderThreads() {
   const mine = a.threads || []; const full = new Map((S.pr.openThreads || []).map((t) => [t.id, t]));
   const others = (S.pr.openThreads || []).filter((t) => !mine.some((m) => m.id === t.id));
   const reply = (t) => {
-    const box = h('textarea', { rows: 3, placeholder: 'Reply (added to the review round; posted when you submit)' });
+    const k = `${prKey()}:reply:${t.id}`;
+    const box = bindDraft(h('textarea', { rows: 3, placeholder: 'Reply (added to the review round; posted when you submit)' }), k, '', { label: `Reply in the thread on ${t.path}:${t.line ?? ''}`, tab: 'threads' });
     return h('div', { class: 'editRow' }, box, h('button', { class: 'small', onclick: async () => {
       if (!box.value.trim()) return;
       await run('Reply added', async () => {
@@ -1124,6 +1301,7 @@ function renderThreads() {
         if (!rid || S.pr.review.status === 'submitted') rid = (await action('start-manual', { repo: S.pr.pr.repo, number: S.pr.pr.number })).review;
         await action('comment-add', { review: rid, kind: 'reply', threadId: t.id, body: box.value });
       });
+      draft.drop(k);
       reloadPr();
     } }, 'Add reply'));
   };
@@ -1149,13 +1327,13 @@ function renderThreads() {
       t.isOutdated ? chip('outdated') : null, h('span', { class: 'grow' }), t.url ? ext(t.url, 'GitHub ↗') : null),
     h('div', { class: 'cardBody' }, t.myLastComment ? h('div', { class: 'small muted' }, 'You:', md(t.myLastComment.body)) : null,
       t.lastComment && t.lastComment.author !== S.state?.login ? h('div', { class: 'small' }, `${t.lastComment.author}:`, md(t.lastComment.body)) : null,
-      !t.isResolved ? reply(t) : null, !t.isResolved ? quick(t) : null, !t.isResolved && full.has(t.id) ? changeBox(t) : null, S.issueFor === t.id && full.has(t.id) ? issueForm(full.get(t.id)) : null))) : h('p', { class: 'muted' }, 'None.'),
+      !t.isResolved ? reply(t) : null, !t.isResolved ? quick(t) : null, !t.isResolved && full.has(t.id) ? changeBox(t) : null, issueOpen(t.id) && full.has(t.id) ? issueForm(full.get(t.id)) : null))) : h('p', { class: 'muted' }, 'None.'),
     h('h3', {}, `Other open threads (${others.length})`),
     others.map((t) => h('div', { class: 'card' }, h('div', { class: 'cardHead' }, h('span', { class: 'loc' }, `${t.path}:${t.line ?? ''}`), t.reviewer ? chip(t.reviewer, 'info') : null,
       t.isOutdated ? chip('outdated') : null, h('span', { class: 'grow' }), t.url ? ext(t.url, 'GitHub ↗') : null),
     h('div', { class: 'cardBody' }, t.comments[0] ? h('div', { class: 'small' }, `${t.comments[0].author}:`, md(firstLine(t.comments[0].body).slice(0, 400))) : null,
       t.comments.length > 1 ? h('div', { class: 'small muted' }, `${t.comments.at(-1).author} (latest):`, md(firstLine(t.comments.at(-1).body).slice(0, 300))) : null,
-      quick(t), changeBox(t), S.issueFor === t.id ? issueForm(t) : null))));
+      quick(t), changeBox(t), issueOpen(t.id) ? issueForm(t) : null))));
 }
 
 // --- jobs, activity, settings ---
@@ -1209,13 +1387,17 @@ function showSettings() {
       h('button', { class: 'small ghost', onclick: () => run('Budget refreshed', () => action('budget')).then(refreshState).then(showSettings) }, 'Refresh budget')),
     ...(repos.length ? [] : [h('div', { class: 'empty' }, 'No repositories yet. Run /pr-review-desk in a clone, or prd repo add owner/repo.')]),
     ...repos.map((r) => {
-      const ta = h('textarea', { class: 'rulesEdit', rows: Math.max(8, JSON.stringify(r.config, null, 2).split('\n').length + 2), value: JSON.stringify(r.config, null, 2), spellcheck: 'false' });
-      const checkout = h('input', { value: r.checkout || '', placeholder: 'local clone (empty: diff-only reviews)' });
-      const remote = h('input', { value: r.remote || '', placeholder: 'remote' });
+      const cfgText = JSON.stringify(r.config, null, 2);
+      const dk = (f) => `settings:${r.slug}:${f}`;
+      const ta = bindDraft(h('textarea', { class: 'rulesEdit', rows: Math.max(8, cfgText.split('\n').length + 2), spellcheck: 'false' }), dk('rules'), cfgText);
+      const checkout = bindDraft(h('input', { placeholder: 'local clone (empty: diff-only reviews)' }), dk('checkout'), r.checkout || '');
+      const remote = bindDraft(h('input', { placeholder: 'remote' }), dk('remote'), r.remote || '');
       const save = () => run('Saved; scores update on the next sync', async () => {
         let cfg; try { cfg = JSON.parse(ta.value || '{}'); } catch (e) { throw new Error(`rules are not valid JSON: ${e.message}`); }
         await action('repo', { slug: r.slug, checkout: checkout.value, remote: remote.value, config: cfg });
+        draft.drop(dk('rules'), dk('checkout'), dk('remote'));
       }).then(refreshState).then(showSettings);
+      const unsaved = [dk('rules'), dk('checkout'), dk('remote')].some((k) => draft.get(k));
       return h('section', { class: 'panel repoPanel' },
         h('div', { class: 'repoHead' }, h('h2', {}, r.slug),
           r.syncing ? chip('syncing', 'running') : r.sync_error ? chip('sync failed', 'bad', r.sync_error) : h('span', { class: 'small muted' }, `synced ${ago(r.synced_at)}`),
@@ -1224,17 +1406,19 @@ function showSettings() {
           h('label', { class: 'toggle small', title: 'Queue AI reviews by the rules below. Nothing posts without you.' },
             h('input', { type: 'checkbox', checked: r.autopilot, onchange: (e) => action('repo', { slug: r.slug, autopilot: e.target.checked }).then(refreshState) }), 'Autopilot')),
         h('p', { class: 'small muted' }, laneLine(r)),
+        unsaved ? h('p', { class: 'warnings' }, 'You have unsaved changes here (kept in this browser). Save them, or ',
+          h('button', { class: 'small ghost', onclick: () => { if (confirm('Discard your unsaved changes to this repository\'s settings?')) { draft.drop(dk('rules'), dk('checkout'), dk('remote')); showSettings(); } } }, 'discard them'), '.') : null,
         r.sync_error ? h('p', { class: 'warnings' }, `Last sync failed: ${r.sync_error}`) : null,
         h('div', { class: 'formGrid' },
           h('label', {}, h('span', {}, 'Checkout'), checkout),
           h('label', {}, h('span', {}, 'Remote'), remote),
           h('button', { class: 'small', onclick: save }, 'Save')),
-        h('details', { class: 'rules' },
+        h('details', { class: 'rules', open: draft.get(dk('rules')) ? true : null },
           h('summary', {}, 'Rules and priorities', Object.keys(r.config).length ? chip(`${Object.keys(r.config).length} override(s)`, 'info') : h('span', { class: 'small muted' }, ' (defaults)')),
           h('div', { class: 'rulesGrid' },
             h('div', {}, h('div', { class: 'small muted' }, 'Your overrides (JSON, merged over the defaults)'), ta,
               h('div', { class: 'editRow' }, h('button', { class: 'primary small', onclick: save }, 'Save rules'),
-                h('button', { class: 'small ghost', onclick: () => { ta.value = JSON.stringify(RULES_EXAMPLE, null, 2); ta.rows = ta.value.split('\n').length + 2; } }, 'Insert example'),
+                h('button', { class: 'small ghost', onclick: () => { ta.value = JSON.stringify(RULES_EXAMPLE, null, 2); ta.rows = ta.value.split('\n').length + 2; ta.dispatchEvent(new Event('input')); } }, 'Insert example'),
                 h('button', { class: 'small ghost', onclick: () => { S.repo = r.slug; previewRules(); } }, 'Preview auto-review'))),
             h('div', {}, h('div', { class: 'small muted' }, 'Effective configuration (read-only)'), h('pre', { class: 'log effective' }, JSON.stringify(r.effective, null, 2))))));
     }));
