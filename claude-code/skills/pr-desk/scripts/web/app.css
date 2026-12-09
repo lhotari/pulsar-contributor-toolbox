@@ -290,3 +290,5 @@ main { min-width: 0; }
 .instrOld { white-space: pre-wrap; padding: 3px 8px; border-left: 3px solid var(--line); margin: 3px 0; }
 .rereview { margin: 8px 0; display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
 .rereview label { display: inline-flex; gap: 4px; align-items: center; }
+.commitFirst { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
+.commitFirst .commitMsg { flex: 1; }

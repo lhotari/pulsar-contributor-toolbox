@@ -444,3 +444,24 @@ test('posting can push the unpushed commits first, and request a re-review from 
   const r2 = await desk.post(one.id, [f.id], { rereview: ['nobody'] });
   assert.ok(r2.results[0].url); assert.match(r2.rereviewed.error, /collaborators/);
 });
+
+test('uncommitted changes refuse posting; "commit and push first" commits them, pushes, then posts', async () => {
+  const one = db.itemByPr('o/r', 1);
+  const wt = one.worktree;
+  fs.appendFileSync(path.join(wt, 'b.txt'), 'changed\n'); fs.writeFileSync(path.join(wt, 'new-file.txt'), 'new\n');
+  const f = db.feedbackOf(one.id).find((x) => !x.gone && x.author !== 'me');
+  desk.setReply(f.id, { reply: 'Fixed as suggested.' });
+  const writes = gh().writes.length;
+  const p = desk.postProblems(one.id, []).find((x) => x.label === 'uncommitted');
+  assert.ok(p.blocking && p.committable); assert.deepEqual(p.files.map((l) => l.trim().split(/\s+/).pop()).sort(), ['b.txt', 'new-file.txt']);
+  await assert.rejects(desk.post(one.id, [f.id], { ack: ['uncommitted', 'unpushed'] }), (e) => e.code === 'ACK' && e.lint.some((x) => x.label === 'uncommitted'),
+    'no acknowledgement posts past uncommitted changes');
+  assert.equal(gh().writes.length, writes, 'nothing posted');
+  const r = await desk.post(one.id, [f.id], { commit: 'Address review comments' });
+  assert.equal(sh(wt, 'status', '--porcelain'), '', 'everything committed, untracked files too');
+  assert.equal(sh(wt, 'log', '-1', '--format=%s'), 'Address review comments');
+  assert.equal(r.committed.sha, sh(wt, 'rev-parse', 'HEAD'));
+  assert.equal(r.pushed.sha, r.committed.sha);
+  assert.equal(sh(FORK, 'rev-parse', `refs/heads/${r.pushed.branch}`), r.committed.sha);
+  assert.ok(r.results[0].url);
+});

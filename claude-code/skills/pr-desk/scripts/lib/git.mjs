@@ -196,6 +196,14 @@ export function status(repo, it) {
   return s;
 }
 
+/** Commit everything in the worktree (tracked changes and untracked files, as `git add -A`); returns the new HEAD. */
+export function commitAll(wt, message) {
+  if (!String(message || '').trim()) throw new Error('a commit message is needed');
+  must(wt, ['add', '-A'], 'git add -A');
+  must(wt, ['commit', '-q', '-m', String(message).trim()], 'git commit');
+  return must(wt, ['rev-parse', 'HEAD']);
+}
+
 /** Where a push of this item goes: the remote holding the PR head, else the branch's push remote. */
 export function pushTarget(repo, it) {
   // Remote names are resolved in the worktree itself: a registered worktree may belong to another clone, where the

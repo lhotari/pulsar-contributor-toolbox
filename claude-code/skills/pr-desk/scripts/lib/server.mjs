@@ -94,7 +94,7 @@ export const ACTIONS = {
   // Feedback
   reply: (a) => desk.setReply(num(a.fid), { reply: a.reply, resolve: a.resolve, instructions: a.instructions, by: 'me' }),
   handled: (a) => desk.markHandled(num(a.fid), a.handled !== false),
-  post: async (a) => desk.post(num(a.id), (a.ids || []).map(Number), { ack: a.ack || [], texts: a.texts || null, push: !!a.push, rereview: (a.rereview || []).map(String) }),
+  post: async (a) => desk.post(num(a.id), (a.ids || []).map(Number), { ack: a.ack || [], texts: a.texts || null, push: !!a.push, commit: a.commit ? String(a.commit) : null, rereview: (a.rereview || []).map(String) }),
   'lint-check': (a) => ({ lints: desk.postProblems(num(a.id), (a.ids || []).map((x) => db.feedback(Number(x))).filter((f) => f.reply)) }),
   // Drafting answers: by default in the PR's Claude session (the conversation that made the changes, resumed or
   // started when no window is open), else by a headless worker.

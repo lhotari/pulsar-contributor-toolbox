@@ -483,9 +483,19 @@ async function openPost(x) {
   const acked = new Set();
   // Unpushed commits: "Push them first" (ticked by default when a fast-forward can do it) or "Post anyway", not both.
   let pushFirst = null;
+  // Uncommitted changes: posting is refused unless "Commit and push first" (with my message) is ticked.
+  const commitFirst = h('input', { type: 'checkbox', checked: true });
+  const commitMsg = h('input', { type: 'text', class: 'commitMsg', value: 'Address review comments', placeholder: 'Commit message' });
   const showProblems = (problems) => fill(box,
     changed ? h('div', { class: 'warnings' }, 'Some drafts changed since the page showed them (the session or a job wrote them): read them below.') : null,
-    ...problems.map((p) => {
+    ...problems.filter((p) => !(p.label === 'unpushed' && problems.some((q) => q.label === 'uncommitted'))).map((p) => {
+      if (p.label === 'uncommitted') {
+        return h('div', { class: 'lintBox', 'data-uncommitted': '1' }, p.text,
+          h('details', { class: 'small' }, h('summary', { class: 'muted' }, 'files'), h('pre', { class: 'mono small' }, (p.files || []).join('\n'))),
+          p.committable ? h('div', { class: 'commitFirst' },
+            h('label', { title: 'git add -A and commit with this message, push (fast-forward) to the PR branch, then post. Nothing posts if the commit or the push fails.' }, commitFirst, 'Commit and push first'), commitMsg)
+            : h('div', { class: 'muted' }, 'The branch is behind the PR: commit, pull and push in the shell or the session first.'));
+      }
       const anyway = h('input', { type: 'checkbox', 'data-ack': p.label, checked: acked.has(p.label) });
       if (p.label !== 'unpushed' || !p.pushable) return h('div', { class: 'lintBox' }, p.text, h('label', {}, anyway, 'Post anyway'));
       if (pushFirst === null) pushFirst = !acked.has(p.label);
@@ -507,13 +517,20 @@ async function openPost(x) {
   $('#postGo').onclick = async (e) => {
     for (const i of box.querySelectorAll('input[data-ack]:checked')) acked.add(i.dataset.ack);
     const acks = [...acked];
+    const dirty = !!box.querySelector('[data-uncommitted]'); const canCommit = box.contains(commitFirst);
+    const commit = canCommit && commitFirst.checked ? commitMsg.value.trim() : null;
+    if (dirty && !commit) {
+      toast(canCommit && commitFirst.checked ? 'Write a commit message'
+        : 'Uncommitted changes in the worktree: replies are not posted until they are committed and pushed (tick "Commit and push first", or commit in the session)', true);
+      return;
+    }
     try {
       e.target.disabled = true;
-      const r = await action('post', { id: x.id, ids: list.map((f) => f.id), ack: acks, push: !!pushFirst, rereview: [...rr].filter(([, i]) => i.checked).map(([u]) => u), texts: Object.fromEntries(list.map((f) => [f.id, { reply: f.reply, resolve: !!f.resolve }])) });
+      const r = await action('post', { id: x.id, ids: list.map((f) => f.id), ack: acks, push: !!pushFirst || !!commit, commit, rereview: [...rr].filter(([, i]) => i.checked).map(([u]) => u), texts: Object.fromEntries(list.map((f) => [f.id, { reply: f.reply, resolve: !!f.resolve }])) });
       const ok = r.results.filter((y) => y.url).length; const bad = r.results.filter((y) => y.error);
       d.close();
       const rv = r.rereviewed;
-      toast(`${r.pushed ? `Pushed ${String(r.pushed.sha).slice(0, 10)} to ${r.pushed.remote}, then posted` : 'Posted'} ${ok} repl${ok === 1 ? 'y' : 'ies'}${bad.length ? `; ${bad.length} held back (see the cards)` : ''}${
+      toast(`${r.committed ? `Committed ${String(r.committed.sha).slice(0, 10)}; ` : ''}${r.pushed ? `Pushed ${String(r.pushed.sha).slice(0, 10)} to ${r.pushed.remote}, then posted` : 'Posted'} ${ok} repl${ok === 1 ? 'y' : 'ies'}${bad.length ? `; ${bad.length} held back (see the cards)` : ''}${
         rv?.requested.length ? `; re-review requested from ${rv.requested.map((u) => `@${u}`).join(', ')}` : ''}${rv?.error ? `; requesting the re-review failed: ${rv.error}` : ''}`, bad.length > 0 || !!rv?.error);
       renderItem($('#main'), x.id);
     } catch (err) {

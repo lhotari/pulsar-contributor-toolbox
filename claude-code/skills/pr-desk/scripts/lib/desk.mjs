@@ -250,6 +250,9 @@ export function postProblems(itemId, list) {
   const it = db.item(itemId); const problems = [];
   if (it.worktree && fs.existsSync(it.worktree)) {
     const st = git.status(db.repo(it.repo), it);
+    // Uncommitted changes refuse posting outright (no "post anyway"): replies would describe code nobody can see.
+    if (st.dirtyCount) problems.push({ label: 'uncommitted', blocking: true, committable: !st.behind, files: st.dirty,
+      text: `${st.dirtyCount} uncommitted change(s) in the worktree; replies that refer to them would describe code that is not on the PR` });
     if (st.ahead > 0) problems.push({ label: 'unpushed', pushable: !st.behind, text: `${st.ahead} commit(s) in the worktree are not pushed to the PR yet; replies that refer to them would point at nothing` });
   }
   return [...problems, ...lints(list)];
@@ -259,7 +262,7 @@ export function postProblems(itemId, list) {
  * Post the chosen reply drafts as me. Re-reads the PR first: a reply whose feedback got a new comment since the draft
  * was written is refused (read it first). Unpushed commits in the worktree, and lint hits, need an acknowledgement.
  */
-export async function post(itemId, ids, { ack = [], texts = null, push = false, rereview = [] } = {}) {
+export async function post(itemId, ids, { ack = [], texts = null, push = false, rereview = [], commit = null } = {}) {
   let it = await syncItem(itemId);
   // `texts` ({id: {reply, resolve}}) is what the confirmation showed: exactly that posts, and a draft changed since
   // (another tab, the session, a job) is held back. Without it (tests, scripts) the current drafts post.
@@ -273,9 +276,15 @@ export async function post(itemId, ids, { ack = [], texts = null, push = false, 
   }
   if (!chosen.length) throw new Error('no reply drafts to post');
   // "Push them first": the unpushed commits go to the PR before anything posts (a refused push posts nothing).
-  let pushed = null;
+  let pushed = null; let committed = null;
+  // "Commit and push first": everything uncommitted becomes one commit with my message, which is pushed (below).
+  if (commit && postProblems(it.id, []).some((p) => p.label === 'uncommitted')) {
+    committed = { sha: git.commitAll(it.worktree, commit), message: String(commit).trim() };
+    db.event(it.id, `Committed the uncommitted changes (${committed.sha.slice(0, 10)}): ${committed.message.split('\n')[0]}`);
+    push = true;
+  }
   if (push && postProblems(it.id, []).some((p) => p.label === 'unpushed')) { pushed = await pushItem(it.id); it = db.item(it.id); }
-  const problems = postProblems(it.id, chosen).filter((p) => !ack.includes(p.label));
+  const problems = postProblems(it.id, chosen).filter((p) => p.blocking || !ack.includes(p.label));
   if (problems.length) throw Object.assign(new Error(problems.map((p) => p.text).join('\n')), { code: 'ACK', lint: problems });
   const results = [];
   for (const f0 of chosen) {
@@ -323,7 +332,7 @@ export async function post(itemId, ids, { ack = [], texts = null, push = false, 
   // Posted drafts are history now; clear them so the next round starts empty (unless rewritten meanwhile).
   const sent = new Map(chosen.map((f) => [f.id, f.reply]));
   for (const r of results) if (r.url && db.feedback(r.id).reply === sent.get(r.id)) db.update('feedback', r.id, { reply: null, reply_by: null, reply_base: null, reply_at: null, resolve: 0, assessment: null });
-  return { results, lane: it.lane, pushed, rereviewed };
+  return { results, lane: it.lane, pushed, committed, rereviewed };
 }
 
 /** A conversation reply quotes what it answers (first lines) and mentions the author. */
