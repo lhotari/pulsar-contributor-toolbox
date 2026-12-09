@@ -481,20 +481,40 @@ async function openPost(x) {
   const box = $('#postLints'); fill(box, );
   // Acknowledgements add up: a problem ticked once stays ticked when the server reports another one.
   const acked = new Set();
+  // Unpushed commits: "Push them first" (ticked by default when a fast-forward can do it) or "Post anyway", not both.
+  let pushFirst = null;
   const showProblems = (problems) => fill(box,
     changed ? h('div', { class: 'warnings' }, 'Some drafts changed since the page showed them (the session or a job wrote them): read them below.') : null,
-    ...problems.map((p) => h('div', { class: 'lintBox' }, p.text, h('label', {}, h('input', { type: 'checkbox', 'data-ack': p.label, checked: acked.has(p.label) }), 'Post anyway'))));
+    ...problems.map((p) => {
+      const anyway = h('input', { type: 'checkbox', 'data-ack': p.label, checked: acked.has(p.label) });
+      if (p.label !== 'unpushed' || !p.pushable) return h('div', { class: 'lintBox' }, p.text, h('label', {}, anyway, 'Post anyway'));
+      if (pushFirst === null) pushFirst = !acked.has(p.label);
+      const first = h('input', { type: 'checkbox', checked: pushFirst, onchange: () => { pushFirst = first.checked; if (first.checked) anyway.checked = false; } });
+      anyway.onchange = () => { if (anyway.checked) { first.checked = false; pushFirst = false; } };
+      return h('div', { class: 'lintBox' }, p.text,
+        h('label', { title: 'git push (fast-forward only) to the PR branch, then post; nothing posts if the push is refused' }, first, 'Push them first'),
+        h('label', {}, anyway, 'Post anyway'));
+    }));
   showProblems(lints);
+  // Re-review: one box per person the replies answer (not me, not bots); reviewers start ticked.
+  const people = [...new Map(list.filter((f) => f.author !== S.state.login && !/\[bot\]$/.test(f.author))
+    .map((f) => [f.author, f.kind === 'thread' || f.kind === 'review'])).entries()];
+  const rr = new Map(people.map(([u, reviewer]) => [u, h('input', { type: 'checkbox', checked: reviewer })]));
+  const rrBox = $('#postRereview') || (() => { const e = h('div', { id: 'postRereview', class: 'rereview' }); box.after(e); return e; })();
+  fill(rrBox, people.length ? [h('b', {}, 'Request a re-review'), ' after posting, from ',
+    ...people.map(([u]) => h('label', { title: `GitHub asks @${u} to review the PR again (only when the reply to them posted)` }, rr.get(u), `@${u}`))] : null);
   $('#postCancel').onclick = () => { d.close(); if (changed) renderItem($('#main'), x.id, { keepScroll: true }); };
   $('#postGo').onclick = async (e) => {
     for (const i of box.querySelectorAll('input[data-ack]:checked')) acked.add(i.dataset.ack);
     const acks = [...acked];
     try {
       e.target.disabled = true;
-      const r = await action('post', { id: x.id, ids: list.map((f) => f.id), ack: acks, texts: Object.fromEntries(list.map((f) => [f.id, { reply: f.reply, resolve: !!f.resolve }])) });
+      const r = await action('post', { id: x.id, ids: list.map((f) => f.id), ack: acks, push: !!pushFirst, rereview: [...rr].filter(([, i]) => i.checked).map(([u]) => u), texts: Object.fromEntries(list.map((f) => [f.id, { reply: f.reply, resolve: !!f.resolve }])) });
       const ok = r.results.filter((y) => y.url).length; const bad = r.results.filter((y) => y.error);
       d.close();
-      toast(`Posted ${ok} repl${ok === 1 ? 'y' : 'ies'}${bad.length ? `; ${bad.length} held back (see the cards)` : ''}`, bad.length > 0);
+      const rv = r.rereviewed;
+      toast(`${r.pushed ? `Pushed ${String(r.pushed.sha).slice(0, 10)} to ${r.pushed.remote}, then posted` : 'Posted'} ${ok} repl${ok === 1 ? 'y' : 'ies'}${bad.length ? `; ${bad.length} held back (see the cards)` : ''}${
+        rv?.requested.length ? `; re-review requested from ${rv.requested.map((u) => `@${u}`).join(', ')}` : ''}${rv?.error ? `; requesting the re-review failed: ${rv.error}` : ''}`, bad.length > 0 || !!rv?.error);
       renderItem($('#main'), x.id);
     } catch (err) {
       if (err.code === 'ACK' && err.lint) showProblems(err.lint); else toast(err.message, true);

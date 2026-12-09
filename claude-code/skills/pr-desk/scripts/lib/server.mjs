@@ -94,7 +94,7 @@ export const ACTIONS = {
   // Feedback
   reply: (a) => desk.setReply(num(a.fid), { reply: a.reply, resolve: a.resolve, instructions: a.instructions, by: 'me' }),
   handled: (a) => desk.markHandled(num(a.fid), a.handled !== false),
-  post: async (a) => desk.post(num(a.id), (a.ids || []).map(Number), { ack: a.ack || [], texts: a.texts || null }),
+  post: async (a) => desk.post(num(a.id), (a.ids || []).map(Number), { ack: a.ack || [], texts: a.texts || null, push: !!a.push, rereview: (a.rereview || []).map(String) }),
   'lint-check': (a) => ({ lints: desk.postProblems(num(a.id), (a.ids || []).map((x) => db.feedback(Number(x))).filter((f) => f.reply)) }),
   // Drafting answers: by default in the PR's Claude session (the conversation that made the changes, resumed or
   // started when no window is open), else by a headless worker.
@@ -149,16 +149,7 @@ export const ACTIONS = {
     db.event(it.id, `Removed worktree ${git.tilde(it.worktree)}`);
     return r;
   },
-  push: async (a) => {
-    const it = db.item(num(a.id));
-    const r = git.push(db.repo(it.repo), it, { force: !!a.force });
-    db.event(it.id, `Pushed ${r.branch} (${r.sha.slice(0, 10)}) to ${r.remote}${a.force ? ' with --force-with-lease' : ''}`);
-    await desk.syncItem(it.id).catch(() => {});
-    // GitHub reports the new head a few seconds late: a sync right after the push can still read the old one, and
-    // the Branch tab would keep offering Push (pressing it again pushes the same commit). The push is the truth.
-    if (it.number && db.item(it.id).head_sha !== r.sha) db.update('items', it.id, { head_sha: r.sha });
-    return r;
-  },
+  push: async (a) => desk.pushItem(num(a.id), { force: !!a.force }),
   pull: (a) => {
     const it = db.item(num(a.id)); const r = git.pullPr(db.repo(it.repo), it);
     if (!r.already) db.event(it.id, `Fast-forwarded the worktree to the PR head ${it.head_sha.slice(0, 10)}`);

@@ -288,3 +288,5 @@ main { min-width: 0; }
 .codeView .snippet .hl { background: var(--info-bg); }
 .instrLog { margin: 0 0 4px; }
 .instrOld { white-space: pre-wrap; padding: 3px 8px; border-left: 3px solid var(--line); margin: 3px 0; }
+.rereview { margin: 8px 0; display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
+.rereview label { display: inline-flex; gap: 4px; align-items: center; }

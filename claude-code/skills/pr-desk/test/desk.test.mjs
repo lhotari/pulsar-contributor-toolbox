@@ -418,5 +418,29 @@ test('after a push the Branch tab no longer offers Push, though GitHub still rep
   await ACTIONS.push({ id: one.id });  // its sync reads the fake GitHub, which never learns the new head
   assert.equal(db.item(one.id).head_sha, head);
   assert.equal(git.status(db.repo('o/r'), db.item(one.id)).ahead, 0, 'nothing left to push');
-  sh(wt, 'reset', '-q', '--hard', before); db.update('items', one.id, { head_sha: known });
+  sh(wt, 'reset', '-q', '--hard', before); sh(FORK, 'update-ref', 'refs/heads/feat-one', before); db.update('items', one.id, { head_sha: known });
+});
+
+test('posting can push the unpushed commits first, and request a re-review from the people answered', async () => {
+  const one = db.itemByPr('o/r', 1);
+  const wt = one.worktree;
+  fs.writeFileSync(path.join(wt, 'b.txt'), 'b\n'); sh(wt, 'add', 'b.txt'); sh(wt, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'fix for the review');
+  const head = sh(wt, 'rev-parse', 'HEAD');
+  const f = db.feedbackOf(one.id).find((x) => !x.gone && x.kind === 'thread' && !x.resolved && x.author !== 'me');
+  desk.setReply(f.id, { reply: `Done in ${head.slice(0, 7)}.` });
+  assert.ok(desk.postProblems(one.id, []).find((p) => p.label === 'unpushed')?.pushable);
+  const r = await desk.post(one.id, [f.id], { push: true, rereview: [f.author, 'someone-not-answered', 'me', 'ci[bot]'] });
+  assert.equal(r.pushed.sha, head);
+  assert.equal(sh(FORK, 'rev-parse', `refs/heads/${r.pushed.branch}`), head, 'pushed before posting');
+  assert.ok(r.results[0].url);
+  assert.deepEqual(r.rereviewed, { requested: [f.author] }, 'only the people whose reply posted; not me, not bots');
+  assert.deepEqual(gh().writes.at(-1), { rereview: 1, reviewers: [f.author] });
+  // A refused re-review request is reported; the replies stay posted.
+  desk.setReply(f.id, { reply: 'One more.' });
+  const s = gh(); for (const x of s.prs[1].reviewThreads.nodes) for (const cm of x.comments.nodes) if (cm.author.login === f.author) cm.author.login = 'nobody';
+  fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(s)); await desk.syncItem(one.id);
+  const f2 = db.feedback(f.id);
+  assert.equal(f2.author, 'nobody'); assert.equal(f2.reply, 'One more.');
+  const r2 = await desk.post(one.id, [f.id], { rereview: ['nobody'] });
+  assert.ok(r2.results[0].url); assert.match(r2.rereviewed.error, /collaborators/);
 });

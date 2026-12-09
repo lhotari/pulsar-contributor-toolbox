@@ -47,6 +47,12 @@ if (args[0] === 'api') {
     st.writes.push({ comment: Number(m[2]), body: body.body });
     ok({ id, html_url: `https://github.com/x/pull/${m[2]}#issuecomment-${id}` });
   }
+  m = /^repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/requested_reviewers$/.exec(path);
+  if (m) {
+    if (body.reviewers.includes('nobody')) fail('{"message":"Reviews may only be requested from collaborators."}');
+    st.writes.push({ rereview: Number(m[2]), reviewers: body.reviewers });
+    ok({ number: Number(m[2]) });
+  }
   fail(`fake-gh: unknown api ${args.join(' ')}`);
 }
 fail(`fake-gh: unknown ${args.join(' ')}`);

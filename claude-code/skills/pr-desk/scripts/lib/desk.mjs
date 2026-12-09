@@ -96,6 +96,11 @@ export function storePr(slug, pr, me) {
   const fields = { title: pr.title, url: pr.url, state: G.prState(pr), draft: pr.isDraft ? 1 : 0, branch: pr.headRefName, head_repo: pr.headRepository?.nameWithOwner || null,
     base_ref: pr.baseRefName, head_sha: pr.headRefOid, ci: G.checks(pr).state, review_decision: pr.reviewDecision || null, mergeable: pr.mergeable || null,
     facts: db.S(G.prFacts(pr)), pr_updated_at: pr.updatedAt, synced_at: db.now(), seen_at: db.now(), updated_at: db.now() };
+  // GitHub reports a pushed head a little late: for a few minutes after a push from the desk, a head that the pushed
+  // commit contains is the stale one, and the pushed commit stays the head.
+  const pushed = it && db.meta(`pushed-${it.id}`) ? JSON.parse(db.meta(`pushed-${it.id}`)) : null;
+  if (pushed && pushed.sha !== pr.headRefOid && Date.now() - Date.parse(pushed.at) < 5 * 60_000
+    && git.git(it.worktree && fs.existsSync(it.worktree) ? it.worktree : repo.checkout, ['merge-base', '--is-ancestor', pr.headRefOid, pushed.sha]).ok) fields.head_sha = pushed.sha;
   if (!it) {
     const r = db.run(`INSERT INTO items (repo, number, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`, slug, pr.number, pr.title, db.now(), db.now());
     it = db.item(Number(r.lastInsertRowid));
@@ -227,12 +232,25 @@ export function lints(list) {
   return out;
 }
 
+/** Push the item's worktree (fast-forward to the PR branch, or with a lease) and record what was pushed. */
+export async function pushItem(itemId, { force = false } = {}) {
+  const it = db.item(itemId);
+  const r = git.push(db.repo(it.repo), it, { force });
+  db.event(it.id, `Pushed ${r.branch} (${r.sha.slice(0, 10)}) to ${r.remote}${force ? ' with --force-with-lease' : ''}`);
+  db.meta(`pushed-${it.id}`, JSON.stringify({ sha: r.sha, at: db.now() }));
+  await syncItem(it.id).catch(() => {});
+  // GitHub reports the new head a few seconds late: a sync right after the push can still read the old one, and
+  // the Branch tab would keep offering Push (pressing it again pushes the same commit). The push is the truth.
+  if (it.number && db.item(it.id).head_sha !== r.sha) db.update('items', it.id, { head_sha: r.sha });
+  return r;
+}
+
 /** What posting these replies needs acknowledged: unpushed commits in the worktree, and the outgoing-text lints. */
 export function postProblems(itemId, list) {
   const it = db.item(itemId); const problems = [];
   if (it.worktree && fs.existsSync(it.worktree)) {
     const st = git.status(db.repo(it.repo), it);
-    if (st.ahead > 0) problems.push({ label: 'unpushed', text: `${st.ahead} commit(s) in the worktree are not pushed to the PR yet; replies that refer to them would point at nothing` });
+    if (st.ahead > 0) problems.push({ label: 'unpushed', pushable: !st.behind, text: `${st.ahead} commit(s) in the worktree are not pushed to the PR yet; replies that refer to them would point at nothing` });
   }
   return [...problems, ...lints(list)];
 }
@@ -241,7 +259,7 @@ export function postProblems(itemId, list) {
  * Post the chosen reply drafts as me. Re-reads the PR first: a reply whose feedback got a new comment since the draft
  * was written is refused (read it first). Unpushed commits in the worktree, and lint hits, need an acknowledgement.
  */
-export async function post(itemId, ids, { ack = [], texts = null } = {}) {
+export async function post(itemId, ids, { ack = [], texts = null, push = false, rereview = [] } = {}) {
   let it = await syncItem(itemId);
   // `texts` ({id: {reply, resolve}}) is what the confirmation showed: exactly that posts, and a draft changed since
   // (another tab, the session, a job) is held back. Without it (tests, scripts) the current drafts post.
@@ -254,6 +272,9 @@ export async function post(itemId, ids, { ack = [], texts = null } = {}) {
     chosen.push({ ...f, resolve: shown ? (shown.resolve ? 1 : 0) : f.resolve });
   }
   if (!chosen.length) throw new Error('no reply drafts to post');
+  // "Push them first": the unpushed commits go to the PR before anything posts (a refused push posts nothing).
+  let pushed = null;
+  if (push && postProblems(it.id, []).some((p) => p.label === 'unpushed')) { pushed = await pushItem(it.id); it = db.item(it.id); }
   const problems = postProblems(it.id, chosen).filter((p) => !ack.includes(p.label));
   if (problems.length) throw Object.assign(new Error(problems.map((p) => p.text).join('\n')), { code: 'ACK', lint: problems });
   const results = [];
@@ -289,11 +310,20 @@ export async function post(itemId, ids, { ack = [], texts = null } = {}) {
       results.push({ id: f.id, error: e.message });
     }
   }
+  // Ask again for a review from the people whose feedback got a reply (only when their reply posted).
+  let rereviewed = null;
+  const answered = new Set(results.filter((r) => r.url).map((r) => chosen.find((f) => f.id === r.id)?.author));
+  const who = [...new Set(rereview)].filter((u) => answered.has(u) && u !== db.meta('login') && !/\[bot\]$/.test(u));
+  if (who.length) {
+    const r = await P.restRaw('POST', `repos/${it.repo}/pulls/${it.number}/requested_reviewers`, { reviewers: who });
+    rereviewed = r.ok ? { requested: who } : { requested: [], error: P.describeApiError(r) };
+    db.event(it.id, r.ok ? `Requested a re-review from ${who.map((u) => `@${u}`).join(', ')}` : `Requesting a re-review from ${who.join(', ')} failed: ${rereviewed.error}`, { level: r.ok ? 'info' : 'error' });
+  }
   it = await syncItem(itemId).catch(() => db.item(itemId));
   // Posted drafts are history now; clear them so the next round starts empty (unless rewritten meanwhile).
   const sent = new Map(chosen.map((f) => [f.id, f.reply]));
   for (const r of results) if (r.url && db.feedback(r.id).reply === sent.get(r.id)) db.update('feedback', r.id, { reply: null, reply_by: null, reply_base: null, reply_at: null, resolve: 0, assessment: null });
-  return { results, lane: it.lane };
+  return { results, lane: it.lane, pushed, rereviewed };
 }
 
 /** A conversation reply quotes what it answers (first lines) and mentions the author. */
