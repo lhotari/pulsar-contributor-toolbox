@@ -11,6 +11,7 @@ import * as git from './lib/git.mjs';
 import * as tmux from './lib/tmux.mjs';
 import * as work from './lib/work.mjs';
 import * as jobs from './lib/jobs.mjs';
+import * as changes from './lib/changes.mjs';
 import * as G from './lib/github.mjs';
 import { addRepo, slugOfClone } from './lib/repos.mjs';
 import { serve, token, DEFAULT_PORT, ACTIONS } from './lib/server.mjs';
@@ -96,6 +97,8 @@ const HELP = `pdk — pr-desk engine (my PRs, their review feedback, worktrees a
   show <item>                              facts, worktree, session, feedback counts
   feedback <item> [--ids 3,5] [--all] [--json]   the feedback, whole conversations, with ids
   reply <feedback-id> (--body "…" | --body-file f) [--resolve]   save a reply draft (posted from the UI)
+  comments <item> [--all] [--json]         my comments on the local changes (the Changes tab), with ids
+  comment-done <comment-id> [--note "…" | --note-file f]   mark a comment on the local changes addressed
   brief <item>                             what a session on the item reads first
   new --repo R --branch B [--base master] [--title T] (--prompt "…" | --prompt-file f) [--no-open]
   register <path> [--title T] [--open new|continue]
@@ -181,6 +184,15 @@ async function main() {
       const f = desk.setReply(cur.id, { reply: body, resolve: o.resolve ? true : undefined, by });
       db.event(f.item_id, `Reply drafted for ${f.author}'s ${f.kind}${f.path ? ` on ${f.path}` : ''} (from the session)`);
       out(`saved the reply draft for feedback ${f.id}; it is posted only from the web UI`); return;
+    }
+    case 'comments': {
+      const it = itemRef(sub && !sub.startsWith('--') ? sub : undefined);
+      out(o.json ? changes.comments(it.id, { all: !!o.all }) : changes.commentsText(it.id, { all: !!o.all })); return;
+    }
+    case 'comment-done': {
+      if (!sub || !/^\d+$/.test(sub)) die('give the comment id: pdk comment-done <id> --note "…"');
+      const c = changes.done(Number(sub), text(o, 'note'));
+      out(`comment ${c.id} on ${changes.where(c)} marked done`); return;
     }
     case 'brief': out(work.brief(itemRef(sub).id)); return;
     case 'new': {

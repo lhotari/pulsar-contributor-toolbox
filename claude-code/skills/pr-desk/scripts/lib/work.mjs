@@ -8,6 +8,7 @@ import * as git from './git.mjs';
 import * as G from './github.mjs';
 import { storePr, refresh } from './desk.mjs';
 import { PDK } from './tmux.mjs';
+import * as changes from './changes.mjs';
 
 /** Which followed repository a directory belongs to (its main checkout is the repo's checkout, or a remote matches). */
 export function repoOfDir(dir) {
@@ -129,6 +130,8 @@ export function brief(id) {
     const n = db.get(`SELECT COUNT(*) n FROM feedback WHERE item_id = ? AND gone = 0 AND needs = 'answer'`, id).n;
     lines.push(`- Feedback waiting on an answer: ${n}. Read it with \`node ${PDK} feedback i${id}\`.`);
   } else if (it.prompt) lines.push('', '## The task', '', it.prompt.trim());
+  const open = changes.comments(id, { all: false });
+  if (open.length) lines.push(`- The user's comments on the local changes not addressed yet: ${open.length} (${open.filter((c) => c.state === 'sent').length} sent to you). Read them with \`node ${PDK} comments i${id}\`; mark each with \`node ${PDK} comment-done <id> --note "…"\` once handled.`);
   if (it.note) lines.push('', `The user's note: ${it.note}`);
   lines.push('', '## Rules', '',
     '- Follow the repository\'s AGENTS.md / CLAUDE.md conventions. Commit with clear messages, one commit per concern.',
@@ -157,6 +160,11 @@ export function preset(id, kind, { ids = [], text = '' } = {}) {
   if (kind === 'merge') {
     const repo = db.repo(it.repo); const up = repo.upstream_remote || 'origin';
     return `Merge the latest ${up}/${it.base_ref || 'master'} into this branch (git fetch ${up} ${it.base_ref || 'master'} first) and resolve the conflicts, keeping both sides' intent. Build and test the touched modules. Don't push.${extra}`;
+  }
+  if (kind === 'revisit') return `${changes.prompt(id, ids)}${extra}`;
+  if (kind === 'commit') {
+    const pr = it.number && it.head_sha ? ` Commits already on the PR (${String(it.head_sha).slice(0, 10)} and its ancestors) are pushed: never rewrite them.` : '';
+    return `Commit the uncommitted changes in this worktree. A revision of a commit that is not pushed yet goes into that commit (\`git commit --fixup=<sha>\`, then \`GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash <its parent>\`); anything else is a new commit with a clear message, one per concern.${pr} Run the closest tests first. Don't push: I push from the desk.${extra}`;
   }
   if (kind === 'create-pr') {
     return `This work is ready for a pull request. Check the commits and the diff against the base once more, push the branch, and create the PR${it.repo === 'apache/pulsar' ? ' with the pulsar-create-pr skill' : ''}. Show me the title and description before creating it.${extra}`;

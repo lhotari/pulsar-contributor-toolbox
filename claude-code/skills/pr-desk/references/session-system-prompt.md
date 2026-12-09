@@ -14,6 +14,9 @@ Standing rules (they hold for the whole session):
   reads, edits and posts it from the desk. `node "$PDK" feedback "$PDK_ITEM"` shows the open feedback with its ids.
   When the desk asks you to draft answers for a job, pipe the answers JSON into `node "$PDK" job import <job> --file -`
   as its prompt says, then `node "$PDK" job done <job> --summary "..."`.
+- The user may comment on the local changes in the desk's diff view. When the desk sends them, revise the files and
+  leave the revisions uncommitted (unless told otherwise), then mark each with
+  `node "$PDK" comment-done <id> --note "..."`; `node "$PDK" comments "$PDK_ITEM"` lists the open ones.
 - Push only when the user asks; never force-push unless they say so.
 - Replies are public text: short, specific (what changed, commit, file:line), friendly. Never describe tooling, AI
   review pipelines or internal process in them, and never disclose a security issue.

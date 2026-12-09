@@ -72,6 +72,7 @@ const work = await import('../scripts/lib/work.mjs');
 const G = await import('../scripts/lib/github.mjs');
 const tmux = await import('../scripts/lib/tmux.mjs');
 const { addRepo } = await import('../scripts/lib/repos.mjs');
+const CHANGES = await import('../scripts/lib/changes.mjs');
 
 test('add the repo: upstream and fork remotes come from the clone', async () => {
   const r = await addRepo('o/r', { checkout: CO });
@@ -279,4 +280,41 @@ test('attaching a Claude worktree resumes its earlier conversation (own, or the 
   fs.writeFileSync(path.join(own, 'aaaaaaaa-0000-0000-0000-000000000000.jsonl'), '{}\n');
   assert.deepEqual([git.previousConversation(CLAUDE_WT).id, git.previousConversation(CLAUDE_WT).cwd], ['aaaaaaaa-0000-0000-0000-000000000000', CLAUDE_WT]);
   delete process.env.CLAUDE_CONFIG_DIR;
+});
+
+test('changes: the local diff (unpushed, uncommitted, untracked), comments on its lines, and the session marking them done', () => {
+  const changes = CHANGES;
+  const one = db.itemByPr('o/r', 1); const repo = db.repo('o/r');
+  const before = fs.readFileSync(path.join(CLAUDE_WT, 'a.txt'), 'utf8');
+  fs.appendFileSync(path.join(CLAUDE_WT, 'a.txt'), 'uncommitted line\n');
+  fs.writeFileSync(path.join(CLAUDE_WT, 'fresh.txt'), 'brand new\n');
+  try {
+    const local = changes.localDiff(repo, one, 'local');
+    assert.equal(local.base, HEAD1, 'against the PR head');
+    assert.deepEqual(local.files.map((f) => [f.path, f.untracked]), [['a.txt', false], ['fresh.txt', true]]);
+    const added = local.files[0].hunks.flatMap((hk) => hk.lines).filter((l) => l.kind === '+').map((l) => l.text);
+    assert.ok(added.includes('three'), 'the unpushed commit is in it'); assert.ok(added.includes('uncommitted line'));
+    const unc = changes.localDiff(repo, one, 'uncommitted');
+    const uncAdded = unc.files.find((f) => f.path === 'a.txt').hunks.flatMap((hk) => hk.lines).filter((l) => l.kind === '+').map((l) => l.text);
+    assert.deepEqual(uncAdded, ['uncommitted line'], 'only what is not committed');
+    const line = local.files[0].hunks.flatMap((hk) => hk.lines).find((l) => l.text === 'uncommitted line');
+
+    const c = changes.save({ id: one.id, path: 'a.txt', side: 'RIGHT', line: line.newNo, code: '+ uncommitted line', body: 'Say why.', scope: 'local' });
+    const p = work.preset(one.id, 'revisit', { ids: [c.id] });
+    assert.match(p, new RegExp(`### Comment ${c.id}: a\\.txt:${line.newNo}`));
+    assert.match(p, /\+ uncommitted line/); assert.match(p, /leave your revisions uncommitted/); assert.match(p, /comment-done <id>/);
+    changes.markSent([c.id]);
+    assert.equal(changes.comment(c.id).state, 'sent');
+    assert.match(work.brief(one.id), /comments on the local changes not addressed yet: 1 \(1 sent to you\)/);
+    const r = spawnSync(process.execPath, [path.join(HERE, '../scripts/pdk.mjs'), 'comment-done', String(c.id), '--note', 'Explained in the commit.'], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual([changes.comment(c.id).state, changes.comment(c.id).note], ['done', 'Explained in the commit.']);
+    assert.throws(() => work.preset(one.id, 'revisit', { ids: [] }), /no comments to send/, 'done comments are not sent again');
+    // Editing an addressed comment makes it a draft again.
+    assert.equal(changes.save({ cid: c.id, body: 'Say why, in the code.' }).state, 'draft');
+    assert.equal(changes.clearDone(one.id), 0);
+    changes.remove(c.id);
+  } finally {
+    fs.writeFileSync(path.join(CLAUDE_WT, 'a.txt'), before); fs.rmSync(path.join(CLAUDE_WT, 'fresh.txt'));
+  }
 });

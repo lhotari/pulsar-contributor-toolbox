@@ -102,7 +102,11 @@ const short = (it) => (it.number ? `#${it.number}` : `L${it.id}`);
 
 // --- state ---
 const S = { state: null, items: [], lane: storage('pdk-lane') || 'active', filter: '', view: null, tab: storage('pdk-tab') || 'feedback',
-  sel: new Set(), noPost: new Set(), expanded: new Set(), showAll: false, saves: new Map(), inflight: new Map(), peekTimer: null, item: null };
+  sel: new Set(), noPost: new Set(), expanded: new Set(), showAll: false, saves: new Map(), inflight: new Map(), peekTimer: null, item: null,
+  chg: null, changes: null };
+// The Changes tab: the diff scope, the line a new comment is being written on (and its text), comments being edited.
+const freshChg = () => ({ scope: storage('pdk-chg-scope') || 'local', newAt: null, newText: '', editing: new Map(), showDone: false, collapsed: new Set(), open: new Set() });
+S.chg = freshChg();
 
 // Reply drafts are saved to the desk as you type (debounced); S.saves holds the ones not saved yet.
 function scheduleSave(fid, patch, stateEl) {
@@ -209,6 +213,7 @@ function workChips(x) {
     x.answer ? chip(`${x.answer} to answer`, 'answer') : null,
     x.drafts ? chip(`${x.drafts} draft repl${x.drafts > 1 ? 'ies' : 'y'}`, 'info') : null,
     x.waiting ? chip(`${x.waiting} waiting on reviewer`, '', 'threads where your reply is the last word') : null,
+    x.comments ? chip(`${x.comments} comment${x.comments > 1 ? 's' : ''} on local changes`, 'info', 'your comments on the diff not addressed yet') : null,
     x.job ? chip(`Claude ${x.job.status}`, 'running') : null,
     x.worktreeMissing ? chip('worktree missing', 'bad', x.worktree) : x.worktree ? chip('worktree', 'ok', x.worktree) : null,
     x.session === 'open' ? chip('session open', 'open') : x.session === 'resumable' ? chip('session', 'resumable', 'a Claude conversation can be resumed') : null,
@@ -259,9 +264,12 @@ async function renderBoard(main) {
 async function loadItem(id) { S.item = await api(`item?id=${id}`); return S.item; }
 async function renderItem(main, id, { keepScroll = false } = {}) {
   const y = window.scrollY;
-  if (!S.item || S.item.item.id !== id) { S.sel = new Set(); S.noPost = new Set(); S.expanded = new Set(); S.showAll = false; }
+  if (!S.item || S.item.item.id !== id) { S.sel = new Set(); S.noPost = new Set(); S.expanded = new Set(); S.showAll = false; S.chg = freshChg(); S.changes = null; }
   const v = await loadItem(id); const x = v.item;
-  const tabs = [['feedback', `Feedback${x.answer ? ` (${x.answer})` : ''}`], ['branch', 'Branch & CI'], ['session', 'Session'], ['activity', 'Activity']];
+  const tabs = [['feedback', `Feedback${x.answer ? ` (${x.answer})` : ''}`], ['changes', `Changes${x.comments ? ` (${x.comments})` : ''}`], ['branch', 'Branch & CI'], ['session', 'Session'], ['activity', 'Activity']];
+  // A refresh reads the diff before redrawing (no flash, the scroll stays); the first visit draws the page first.
+  const chgReady = S.tab === 'changes' && S.changes?.itemId === x.id;
+  if (chgReady) await loadChanges(x);
   if (!tabs.some(([t]) => t === S.tab)) S.tab = 'feedback';
   const body = h('div', {});
   fill(main, 
@@ -283,6 +291,10 @@ async function renderItem(main, id, { keepScroll = false } = {}) {
     h('div', { class: 'tabs' }, tabs.map(([t, label]) => h('button', { class: S.tab === t ? 'on' : '', onclick: async () => { await flushAll(); S.tab = t; storage('pdk-tab', t); history.replaceState(null, '', `#/item/${id}/${t}`); renderItem(main, id); } }, label))),
     body);
   if (S.tab === 'feedback') renderFeedback(body, v);
+  else if (S.tab === 'changes') {
+    if (!chgReady) { fill(body, h('div', { class: 'muted' }, 'Reading the worktree…')); await loadChanges(x); }
+    renderChanges(body, v);
+  }
   else if (S.tab === 'branch') await renderBranch(body, v);
   else if (S.tab === 'session') renderSession(body, v);
   else renderEvents(body, v.events);
@@ -444,14 +456,16 @@ async function openPost(x) {
   d.showModal();
 }
 
-async function openSend(x, presetKind) {
+async function openSend(x, presetKind, opts = {}) {
   await flushAll();
   const d = $('#sendDialog'); const sel = $('#sendPreset'); const ta = $('#sendText'); const key = `pdk-send-${x.id}`;
   const alive = S.item?.tmux?.alive && S.item?.tmux?.claude;
   $('#sendNote').textContent = alive ? 'Claude\'s window is open; the text is typed into it.' : 'Claude is not running for this item: it is started in the worktree first, then given this text.';
+  // "Revise per my comments" sends the comments on the diff (the ones given, else every draft) and marks them sent.
+  const presetIds = () => (sel.value === 'revisit' ? opts.comments || (S.changes?.comments || []).filter((c) => c.state === 'draft').map((c) => c.id) : [...S.sel]);
   const fill = async () => {
     if (!sel.value) { ta.value = storage(key) || ''; return; }
-    try { ta.value = (await api(`preset?id=${x.id}&kind=${sel.value}&ids=${[...S.sel].join(',')}`)).text; } catch (e) { ta.value = ''; toast(e.message, true); }
+    try { ta.value = (await api(`preset?id=${x.id}&kind=${sel.value}&ids=${presetIds().join(',')}`)).text; } catch (e) { ta.value = ''; toast(e.message, true); }
   };
   sel.value = presetKind || ''; await fill();
   sel.onchange = fill;
@@ -459,10 +473,161 @@ async function openSend(x, presetKind) {
   $('#sendCancel').onclick = () => d.close();
   $('#sendGo').onclick = async (e) => {
     if (!ta.value.trim()) return toast('Nothing to send', true);
-    await run((r) => (r?.started ? 'Claude started; the text is typed in once it is ready' : 'Sent to the session'), () => action('send', { id: x.id, text: ta.value }), e.target);
+    await run((r) => (r?.started ? 'Claude started; the text is typed in once it is ready' : 'Sent to the session'), () => action('send', { id: x.id, text: ta.value, comments: sel.value === 'revisit' ? presetIds() : null }), e.target);
     storage(key, null); d.close(); renderItem($('#main'), x.id, { keepScroll: true });
   };
   d.showModal();
+}
+
+// --- changes tab: the diff of the local changes, with my comments for the session ---
+async function loadChanges(x) {
+  if (!x.worktreeFull || x.worktreeMissing) { S.changes = null; return; }
+  try { S.changes = { ...await api(`changes?id=${x.id}&scope=${S.chg.scope}`), itemId: x.id }; } catch (e) { S.changes = { error: e.message, files: [], comments: [], itemId: x.id }; }
+}
+const changeWhere = (c) => `${c.path}${c.line ? `:${c.start_line ? `${c.start_line}-` : ''}${c.line}` : ''}${c.side === 'LEFT' ? ' (old)' : ''}`;
+const lineText = (l) => `${l.kind === ' ' ? ' ' : l.kind} ${l.text}`;
+
+function changeCard(c, x, { snippet = false } = {}) {
+  const main = $('#main'); const C = S.chg;
+  const again = () => renderItem(main, x.id, { keepScroll: true });
+  const editing = C.editing.has(c.id);
+  const stateChip = c.state === 'draft' ? chip('draft', 'info', 'not sent to Claude yet') : c.state === 'sent' ? chip(`sent ${ago(c.sent_at)}`, 'running', 'Claude is working on it') : chip('addressed', 'ok');
+  let body;
+  if (editing) {
+    const ta = h('textarea', { rows: Math.max(3, C.editing.get(c.id).split('\n').length + 1), value: C.editing.get(c.id),
+      oninput: (e) => C.editing.set(c.id, e.target.value), onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save(); if (e.key === 'Escape') { C.editing.delete(c.id); again(); } } });
+    const save = () => run(c.state === 'draft' ? 'Saved' : 'Saved as a draft again', () => action('change-comment', { cid: c.id, body: ta.value })).then(() => { C.editing.delete(c.id); again(); });
+    body = [ta, h('div', { class: 'toolbar small' }, h('button', { class: 'small primary', onclick: save }, 'Save'), h('button', { class: 'small ghost', onclick: () => { C.editing.delete(c.id); again(); } }, 'Cancel'),
+      c.state !== 'draft' ? h('span', { class: 'muted' }, 'Saving makes it a draft again, to send once more.') : null)];
+    setTimeout(() => ta.focus(), 0);
+  } else body = md(c.body);
+  return h('div', { class: `card chgCard ${c.state}`, id: `cc-${c.id}` },
+    h('div', { class: 'cardHead' }, stateChip, h('span', { class: 'loc' }, changeWhere(c)), h('span', { class: 'muted small' }, ago(c.updated_at)), h('span', { class: 'grow' }),
+      !editing && c.state !== 'done' ? h('button', { class: 'small ghost', onclick: () => { C.editing.set(c.id, c.body); again(); } }, 'Edit') : null,
+      c.state === 'done' ? h('button', { class: 'small ghost', title: 'Not settled: make it a draft again, to send once more', onclick: () => run('Reopened', () => action('change-comment-reopen', { cid: c.id })).then(again) }, 'Reopen') : null,
+      h('button', { class: 'small ghost', onclick: () => { if (c.state === 'done' || confirm('Delete this comment?')) run('Deleted', () => action('change-comment-delete', { cid: c.id })).then(again); } }, 'Delete')),
+    h('div', { class: 'cardBody' },
+      snippet && c.code ? h('pre', { class: 'snippet' }, c.code.split('\n').map((l) => h('div', { class: l.startsWith('+') ? 'add' : l.startsWith('-') ? 'del' : '' }, l))) : null,
+      body,
+      c.note ? h('div', { class: 'chgNote' }, h('b', {}, 'Claude: '), md(c.note)) : null));
+}
+
+function newChangeBox(x) {
+  const main = $('#main'); const C = S.chg; const at = C.newAt;
+  const ta = h('textarea', { rows: 4, value: C.newText, placeholder: 'What should change here? (⌘/Ctrl+Enter saves)', oninput: (e) => { C.newText = e.target.value; },
+    onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save(); if (e.key === 'Escape') cancel(); } });
+  const cancel = () => { if (C.newText.trim() && !confirm('Discard this comment?')) return; C.newAt = null; C.newText = ''; renderItem(main, x.id, { keepScroll: true }); };
+  const save = () => run('Comment saved', () => action('change-comment', { id: x.id, path: at.path, side: at.side, line: at.line, start_line: at.start, code: at.code, body: ta.value, scope: S.chg.scope }))
+    .then(() => { C.newAt = null; C.newText = ''; renderItem(main, x.id, { keepScroll: true }); });
+  setTimeout(() => ta.focus(), 0);
+  return h('div', { class: 'card chgCard new' },
+    h('div', { class: 'cardHead' }, h('b', {}, 'New comment'), h('span', { class: 'loc' }, changeWhere({ ...at, start_line: at.start }))),
+    h('div', { class: 'cardBody' }, ta, h('div', { class: 'toolbar small' }, h('button', { class: 'small primary', onclick: save }, 'Save comment'), h('button', { class: 'small ghost', onclick: cancel }, 'Cancel'),
+      h('span', { class: 'muted' }, 'Comments wait as drafts until you send them to Claude.'))));
+}
+
+function renderChanges(body, v) {
+  const x = v.item; const main = $('#main'); const C = S.chg; const d = S.changes;
+  const again = () => renderItem(main, x.id, { keepScroll: true });
+  if (!d) { fill(body, h('div', { class: 'empty' }, x.worktreeMissing ? `The worktree ${x.worktree} is gone.` : 'No worktree yet: create one (above) to see and comment on local changes.')); return; }
+  const comments = d.comments || [];
+  const drafts = comments.filter((c) => c.state === 'draft');
+  const sent = comments.filter((c) => c.state === 'sent');
+  const doneN = comments.filter((c) => c.state === 'done').length;
+  const visible = comments.filter((c) => C.showDone || c.state !== 'done');
+  // A comment shows on its line while that line still reads as it did; otherwise above the diff, with its snippet.
+  const lineAt = new Map();
+  for (const f of d.files) for (const hk of f.hunks) for (const l of hk.lines) {
+    if (l.kind === '-') lineAt.set(`${f.path}|LEFT|${l.oldNo}`, l); else lineAt.set(`${f.path}|RIGHT|${l.newNo}`, l);
+  }
+  const inline = new Map(); const elsewhere = [];
+  for (const c of visible) {
+    const f = d.files.find((y) => y.path === c.path);
+    const key = c.line ? `${c.path}|${c.side}|${c.line}` : `${c.path}|file`;
+    const l = c.line ? lineAt.get(key) : null;
+    const last = String(c.code || '').split('\n').pop();
+    const fits = f && (c.line ? l && (!c.code || last.slice(2) === l.text) : true);
+    if (fits) { if (!inline.has(key)) inline.set(key, []); inline.get(key).push(c); } else elsewhere.push(c);
+  }
+  let add = 0; let del = 0;
+  for (const f of d.files) for (const hk of f.hunks) for (const l of hk.lines) { if (l.kind === '+') add++; else if (l.kind === '-') del++; }
+
+  const pick = (f, hk, l, side, e) => {
+    const no = side === 'LEFT' ? l.oldNo : l.newNo; if (!no) return;
+    const flat = f.hunks.flatMap((hh) => hh.lines);
+    const idxOf = (n) => flat.findIndex((y) => (side === 'LEFT' ? y.kind !== '+' && y.oldNo === n : y.kind !== '-' && y.newNo === n));
+    let start = null; let line = no;
+    if (e.shiftKey && C.newAt && C.newAt.path === f.path && C.newAt.side === side && C.newAt.line) { start = Math.min(C.newAt.start || C.newAt.line, no); line = Math.max(C.newAt.line, no); }
+    const i0 = idxOf(start || line); const i1 = idxOf(line);
+    const code = flat.slice(Math.min(i0, i1), Math.max(i0, i1) + 1).map(lineText).join('\n');
+    if (C.newText.trim() && !(e.shiftKey && C.newAt) && !confirm('Discard the comment you are writing?')) return;
+    if (!e.shiftKey) C.newText = '';
+    C.newAt = { path: f.path, side, line, start, code };
+    again();
+  };
+  const inSel = (f, side, no) => C.newAt && C.newAt.path === f.path && C.newAt.side === side && C.newAt.line && no >= (C.newAt.start || C.newAt.line) && no <= C.newAt.line;
+
+  const fileView = (f) => {
+    const fileCs = inline.get(`${f.path}|file`) || [];
+    const hasCs = visible.some((c) => c.path === f.path) || C.newAt?.path === f.path;
+    const collapsed = C.collapsed.has(f.path) || (f.lines > 800 && !C.open.has(f.path) && !hasCs);
+    const bodyEl = h('div', { class: 'diffBody' });
+    if (f.binary) bodyEl.append(h('div', { class: 'hunk' }, 'Binary file.'));
+    else if (f.truncated) bodyEl.append(h('div', { class: 'hunk' }, `Not shown: the diff is too large (${f.lines} lines). Open it in the editor.`));
+    else if (collapsed) bodyEl.append(h('div', { class: 'hunk' }, h('button', { class: 'small', onclick: () => { C.collapsed.delete(f.path); C.open.add(f.path); again(); } }, `Show ${f.lines} lines`)));
+    else {
+      for (const hk of f.hunks) {
+        bodyEl.append(h('div', { class: 'hunk' }, `@@ -${hk.oldStart},${hk.oldLines} +${hk.newStart},${hk.newLines} @@`));
+        for (const l of hk.lines) {
+          const side = l.kind === '-' ? 'LEFT' : 'RIGHT'; const no = side === 'LEFT' ? l.oldNo : l.newNo;
+          bodyEl.append(h('div', { class: `row${inSel(f, side, no) ? ' sel' : ''}` },
+            h('span', { class: 'num', title: l.oldNo ? 'Comment on the old line' : null, onclick: (e) => pick(f, hk, l, side, e) }, l.oldNo ?? ''),
+            h('span', { class: 'num', title: l.newNo ? 'Comment on this line (shift-click another for a range)' : null, onclick: (e) => pick(f, hk, l, side, e) }, l.newNo ?? ''),
+            h('span', { class: `ln ${l.kind === '+' ? 'add' : l.kind === '-' ? 'del' : ''}` }, lineText(l))));
+          const here = inline.get(`${f.path}|${side}|${no}`) || [];
+          if (here.length) bodyEl.append(h('div', { class: 'inlineCards' }, here.map((c) => changeCard(c, x))));
+          if (C.newAt && !C.newAt.file && C.newAt.path === f.path && C.newAt.side === side && C.newAt.line === no) bodyEl.append(h('div', { class: 'inlineCards' }, newChangeBox(x)));
+        }
+      }
+    }
+    return h('div', { class: 'diff', id: `f-${encodeURIComponent(f.path)}` },
+      h('div', { class: 'diffHead' },
+        h('button', { class: 'small ghost twisty', title: collapsed ? 'Expand' : 'Collapse', onclick: () => { if (collapsed) { C.collapsed.delete(f.path); C.open.add(f.path); } else { C.collapsed.add(f.path); C.open.delete(f.path); } again(); } }, collapsed ? '▸' : '▾'),
+        chip(f.untracked ? 'untracked' : f.status, f.untracked ? 'warn' : ''), h('span', {}, f.path), f.oldPath && f.oldPath !== f.path && f.status === 'renamed' ? h('span', { class: 'muted' }, `← ${f.oldPath}`) : null,
+        h('span', { class: 'grow' }),
+        h('button', { class: 'small ghost', onclick: () => { C.newAt = { path: f.path, side: 'RIGHT', line: null, start: null, code: null, file: true }; C.newText = ''; again(); } }, 'Comment on file')),
+      C.newAt?.file && C.newAt.path === f.path ? h('div', { class: 'inlineCards' }, newChangeBox(x)) : null,
+      fileCs.length ? h('div', { class: 'inlineCards' }, fileCs.map((c) => changeCard(c, x))) : null,
+      bodyEl);
+  };
+
+  const scopeSel = h('select', { title: 'Not pushed yet: unpushed commits and uncommitted changes against the PR head (or the pushed branch). Uncommitted only: against HEAD. Whole branch: against the merge base with the base branch.', onchange: (e) => { C.scope = e.target.value; storage('pdk-chg-scope', C.scope); renderItem(main, x.id, { keepScroll: false }); } },
+    Object.entries(d.scopes || {}).map(([k, t]) => h('option', { value: k, selected: k === C.scope }, t)));
+  fill(body,
+    h('div', { class: 'toolbar' }, scopeSel,
+      h('button', { class: 'ghost', title: 'Read the worktree again', onclick: (e) => run(null, async () => again(), e.target) }, 'Refresh'),
+      h('span', { class: 'grow' }),
+      h('button', { class: 'primary', disabled: !drafts.length, title: 'Type the draft comments into the PR\'s Claude session (started when its window is closed). It revises the changes without committing and marks each comment addressed with a note.',
+        onclick: () => openSend(x, 'revisit', { comments: drafts.map((c) => c.id) }) }, drafts.length ? `Send ${drafts.length} comment${drafts.length > 1 ? 's' : ''} to Claude…` : 'Send comments to Claude…'),
+      h('button', { disabled: !d.dirty, title: 'Ask the session to commit the uncommitted changes (revisions of unpushed commits are folded into them)', onclick: () => openSend(x, 'commit') }, 'Commit…'),
+      h('button', { title: 'Push from the Branch & CI tab', onclick: () => { location.hash = `#/item/${x.id}/branch`; } }, 'Push…')),
+    d.error ? h('div', { class: 'lintBox' }, d.error) : null,
+    h('p', { class: 'small muted' },
+      `${d.files.length} file${d.files.length === 1 ? '' : 's'}, +${add} −${del} against ${d.baseLabel || '?'}`,
+      d.commits?.length ? ` · ${d.commits.length} commit${d.commits.length > 1 ? 's' : ''}` : '', d.dirty ? ` · ${d.dirty} uncommitted` : ' · nothing uncommitted',
+      sent.length ? ` · ${sent.length} comment${sent.length > 1 ? 's' : ''} with Claude` : '',
+      '. Click a line number to comment; shift-click another line for a range.'),
+    d.behindPr ? h('div', { class: 'warnings' }, `The worktree is ${d.behindPr} commit(s) behind the PR head (pushed from elsewhere): the diff shows those commits reversed. Fast-forward it on the Branch & CI tab.`) : null,
+    d.skipped?.length ? h('div', { class: 'small muted' }, `Untracked files not shown (too large or too many): ${d.skipped.slice(0, 10).join(', ')}${d.skipped.length > 10 ? ' …' : ''}`) : null,
+    d.commits?.length ? h('details', { class: 'small' }, h('summary', { class: 'muted' }, `Commits in this diff (${d.commits.length})`),
+      h('ul', { class: 'checks mono' }, d.commits.map((c) => h('li', {}, `${c.sha.slice(0, 10)} ${c.subject} `, h('span', { class: 'muted' }, c.when))))) : null,
+    elsewhere.length || doneN ? h('div', { class: 'panel chgElsewhere' },
+      h('div', { class: 'toolbar small' }, h('b', {}, elsewhere.length ? `Comments not on a line of this diff (${elsewhere.length})` : 'Comments'),
+        h('span', { class: 'muted' }, elsewhere.length ? 'the line changed since, or another scope' : ''), h('span', { class: 'grow' }),
+        doneN ? h('label', { class: 'toggle' }, h('input', { type: 'checkbox', checked: C.showDone, onchange: (e) => { C.showDone = e.target.checked; again(); } }), `show addressed (${doneN})`) : null,
+        doneN ? h('button', { class: 'small ghost', onclick: () => run((r) => `Cleared ${r.removed}`, () => action('change-comments-clear', { id: x.id })).then(again) }, 'Clear addressed') : null),
+      elsewhere.map((c) => changeCard(c, x, { snippet: true }))) : null,
+    d.files.length ? d.files.map(fileView) : h('div', { class: 'empty' }, C.scope === 'local' ? 'Nothing local: the worktree matches what is pushed. Pick "Whole branch vs base" to comment on all of it.' : 'No changes.'));
 }
 
 async function renderBranch(body, v) {
@@ -679,7 +844,7 @@ setInterval(async () => {
   if (document.hidden || busyTyping() || document.querySelector('dialog[open]')) return;
   const r = route();
   if (r.view === 'board') { await loadState().catch(() => {}); renderBoard($('#main')).catch(() => {}); }
-  else if (r.view === 'item' && S.tab !== 'session') renderItem($('#main'), r.id, { keepScroll: true }).catch(() => {});
+  else if (r.view === 'item' && S.tab !== 'session' && !(S.tab === 'changes' && (S.chg.newAt || S.chg.editing.size))) renderItem($('#main'), r.id, { keepScroll: true }).catch(() => {});
 }, 20_000);
 
 render();

@@ -57,7 +57,7 @@ One window per item in the tmux session from Settings (default: the attached one
 - **Attaching a worktree I worked in with Claude resumes that conversation** (on sync, Create worktree, Register): the latest conversation started in the worktree; for a subagent's worktree (`.claude/worktrees/agent-<id>`, which has none of its own) the conversation that spawned the agent, found through its `subagents/agent-<id>.meta.json`, resumed in its own directory with the worktree added (`--add-dir`). Its first prompt tells it the desk now tracks the PR and where the worktree is. A conversation another `claude` process has open is not resumed twice.
 - Prompts are typed in once Claude shows its input box; when it does not (a trust or login question) the Session tab shows "Send the waiting prompt now". Send refuses while a question or permission prompt is open (Enter would answer it).
 - **Shell** — splits the window with a shell in the worktree on the right (made once, tagged, then selected). Send, Peek and prompts always target Claude's pane.
-- **Send…** — free text or a preset: *address the ticked feedback in code, then draft replies*, *fix the failing CI*, *merge the latest base*, *push and create the PR* (pulsar-create-pr for apache/pulsar), *where does this stand*. A closed window is started first.
+- **Send…** — free text or a preset: *address the ticked feedback in code, then draft replies*, *fix the failing CI*, *merge the latest base*, *revise the local changes per my comments on the diff*, *commit the uncommitted changes*, *push and create the PR* (pulsar-create-pr for apache/pulsar), *where does this stand*. A closed window is started first.
 - **Peek** — the Session tab shows Claude's pane live.
 
 ## Answering review feedback
@@ -68,6 +68,15 @@ The Feedback tab lists each piece with its whole conversation, Claude's assessme
 2. Edit; tick "resolve after posting" for threads.
 3. **Post N replies…** reloads the drafts and shows exactly what posts as me; a draft changed after that preview is refused. Thread replies go into the thread; conversation and review replies become one PR comment quoting the point and @mentioning its author. Refused until acknowledged (all at once, ticks kept): unpushed commits in the worktree (a reply would point at nothing) and the outgoing-text lints (pipeline mechanics, security disclosure). Held back: a reply whose thread got a new comment, or whose author wrote again, since it was drafted.
 
+## Reviewing local changes before they are committed and pushed
+
+The **Changes** tab shows the worktree's diff with my comments on its lines, for Claude to revisit before anything is committed or pushed. Scopes: **Not pushed yet** (default: against the PR head, or the pushed branch / merge base for local work, so unpushed commits, uncommitted and untracked files), **Uncommitted only** (against HEAD), **Whole branch vs base** (against the merge base).
+
+1. Click a line number to comment (shift-click a second line for a range; removed lines anchor on the old side), or **Comment on file**. Comments are drafts, saved in the desk (`change_comments`), with the lines they were made on.
+2. **Send N comments to Claude…** opens Send with the *revise per my comments* preset: each comment with its file:line and diff lines. The session edits the files and leaves its revisions **uncommitted**, then marks each comment with `pdk comment-done <id> --note "…"`; the note shows beside the comment. Sent comments are marked sent.
+3. Look at the diff again (Refresh). A comment stays on its line while that line reads the same; otherwise it is listed above the diff with its snippet. **Reopen** or edit one that is not settled (it becomes a draft again), then send again.
+4. **Commit…** asks the session to commit (revisions of unpushed commits folded in with `--fixup` + autosquash, never rewriting pushed commits); then **Push** on Branch & CI.
+
 ## New work and registering
 
 - **New work…** — repository, title (the branch name is derived with Settings' prefix, e.g. `lh-`), base (default master), prompt. Fetches the base from the upstream remote, creates the branch in `<checkout>/.claude/worktrees/<branch>` with my fork as its push remote, puts it in Local work, and starts Claude with the brief and the prompt.
@@ -75,7 +84,7 @@ The Feedback tab lists each piece with its whole conversation, Claude's assessme
 
 ## Session and worker commands
 
-Sessions (and the user) use: `node "$PDK" brief <item>`, `feedback <item> [--ids 3,5] [--all]`, `reply <feedback-id> --body-file f [--resolve]`, `show <item>`. `<item>` is `i<id>`, a PR number, or a worktree path; inside a session `$PDK_ITEM` is the default.
+Sessions (and the user) use: `node "$PDK" brief <item>`, `feedback <item> [--ids 3,5] [--all]`, `reply <feedback-id> --body-file f [--resolve]`, `comments <item> [--all]`, `comment-done <comment-id> --note "…"`, `show <item>`. `<item>` is `i<id>`, a PR number, or a worktree path; inside a session `$PDK_ITEM` is the default.
 
 A headless worker (prompt starts "You are a headless worker for the pr-desk skill"): `node "$PDK" job show <job>` (the PR, the worktree, whether it is at the PR head, each piece of feedback with its conversation), read the code at the PR head, write the job's `answers.json` as `{"answers": [{"feedbackId", "verdict", "reply", "resolve", "plan", "evidence"}], "summary"}`, `job import <job> --file …`, then `job done <job> --summary "…"` or `job fail <job> --reason "…"`. Replies are public: first person, short, specific; no tooling or review-pipeline talk; never disclose a security issue.
 

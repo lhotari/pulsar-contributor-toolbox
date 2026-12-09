@@ -264,3 +264,14 @@ html, body { max-width: 100%; overflow-x: hidden; }
 main { min-width: 0; }
 .lanes { overflow-x: auto; max-width: 100%; scrollbar-width: thin; }
 .chip.requested { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
+/* Changes tab: my comments on the local diff */
+.chgCard { margin: 6px 0; }
+.chgCard.draft { border-left: 3px solid var(--accent); }
+.chgCard.sent { border-left: 3px solid var(--warn); }
+.chgCard.done { border-left: 3px solid var(--ok); opacity: .8; }
+.chgCard.new { outline: 2px solid var(--accent); }
+.chgCard .snippet { margin: -8px -10px 8px; }
+.chgNote { margin-top: 6px; padding: 6px 8px; background: var(--ok-bg); border-radius: 6px; }
+.chgNote .md p:last-child { margin-bottom: 0; }
+.chgElsewhere { margin-bottom: 12px; }
+.diffHead .twisty { padding: 0 5px; }

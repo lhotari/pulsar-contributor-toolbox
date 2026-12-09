@@ -80,6 +80,23 @@ CREATE TABLE IF NOT EXISTS feedback (
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   UNIQUE (item_id, gh_id)
 );
+-- My comments on the local changes of an item (the diff of its worktree against the PR head, before they are
+-- committed and pushed). Sent to the item's Claude session, which revises the changes and marks each one done.
+CREATE TABLE IF NOT EXISTS change_comments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id INTEGER NOT NULL,
+  path TEXT NOT NULL,
+  side TEXT NOT NULL DEFAULT 'RIGHT',   -- RIGHT: the worktree's line; LEFT: the old line (a removed one)
+  line INTEGER,                         -- NULL: about the whole file
+  start_line INTEGER,                   -- a range start_line..line
+  code TEXT,                            -- the commented diff lines when the comment was made ("+ text" / "- text" / "  text")
+  body TEXT NOT NULL,
+  scope TEXT,                           -- the diff it was made on: local | uncommitted | base
+  state TEXT NOT NULL DEFAULT 'draft',  -- draft | sent | done
+  note TEXT,                            -- Claude's note when it marks the comment done
+  sent_at TEXT, done_at TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS jobs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   item_id INTEGER NOT NULL,

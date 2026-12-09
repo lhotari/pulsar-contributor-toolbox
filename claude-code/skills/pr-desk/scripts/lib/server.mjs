@@ -14,6 +14,7 @@ import * as git from './git.mjs';
 import * as tmux from './tmux.mjs';
 import * as work from './work.mjs';
 import * as jobs from './jobs.mjs';
+import * as changes from './changes.mjs';
 import * as G from './github.mjs';
 import { addRepo } from './repos.mjs';
 
@@ -48,6 +49,7 @@ function row(x) {
     size: (it.facts.additions || 0) + (it.facts.deletions || 0), updated: it.pr_updated_at || it.updated_at, closedAt: it.facts.closedAt || null,
     answer: fb.filter((f) => f.needs === 'answer').length, waiting: fb.filter((f) => f.needs === 'waiting').length, drafts: fb.filter((f) => f.drafted).length,
     worktree: it.worktree ? git.tilde(it.worktree) : null, worktreeMissing: !!it.worktree && !fs.existsSync(it.worktree),
+    comments: db.get(`SELECT COUNT(*) n FROM change_comments WHERE item_id = ? AND state != 'done'`, it.id).n,
     session: alive ? 'open' : git.claudeSessionExists(it.claude_session) ? 'resumable' : null,
     hold: it.hold, holdUntil: it.hold_until, holdOnActivity: !!it.hold_mark, note: it.note, job: job || null };
 }
@@ -164,9 +166,16 @@ export const ACTIONS = {
   send: async (a) => {
     const id = num(a.id);
     const text = a.preset ? work.preset(id, a.preset, { ids: (a.ids || []).map(Number), text: a.text || '' }) : a.text;
-    if (!tmux.windowAlive(db.item(id).tmux_window, id)) return ACTIONS.open({ id, prompt: text });
-    return tmux.send(id, text, { force: !!a.force });
+    const r = tmux.windowAlive(db.item(id).tmux_window, id) ? await tmux.send(id, text, { force: !!a.force }) : await ACTIONS.open({ id, prompt: text });
+    // Comments on the local changes that went out with this text.
+    if (a.comments?.length) { changes.markSent(a.comments); db.event(id, `Sent ${a.comments.length} comment(s) on the local changes to the Claude session`); }
+    return r;
   },
+  // Comments on the local changes (the Changes tab)
+  'change-comment': (a) => changes.save(a),
+  'change-comment-delete': (a) => { changes.remove(num(a.cid)); return {}; },
+  'change-comment-reopen': (a) => changes.reopen(num(a.cid)),
+  'change-comments-clear': (a) => ({ removed: changes.clearDone(num(a.id)) }),
   'send-prompt': async (a) => ({ state: await tmux.deliver(num(a.id), { wait: !a.now }) }),
   'close-window': (a) => { tmux.close(num(a.id)); return {}; },
   'open-editor': (a) => { const it = db.item(num(a.id)); spawn(process.env.PDK_EDITOR || 'code', [it.worktree], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref(); return {}; },
@@ -221,6 +230,8 @@ export function serve({ port = null, open = false } = {}) {
         if (ep === 'items') return send(200, items());
         if (ep === 'item') return send(200, itemView(num(q.id)));
         if (ep === 'branch') { const it = db.item(num(q.id)); return send(200, git.status(db.repo(it.repo), it)); }
+        if (ep === 'changes') { const it = db.item(num(q.id)); return send(200, { ...changes.localDiff(db.repo(it.repo), it, q.scope || 'local'), comments: changes.comments(it.id) }); }
+        if (ep === 'change-comments') return send(200, changes.comments(num(q.id)));
         if (ep === 'peek') return send(200, tmux.peek(num(q.id), num(q.lines || 80)));
         if (ep === 'preset') return send(200, { text: work.preset(num(q.id), q.kind, { ids: (q.ids || '').split(',').filter(Boolean).map(Number) }) });
         if (ep === 'discover') return send(200, work.discover());
