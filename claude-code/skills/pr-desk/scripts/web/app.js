@@ -395,7 +395,7 @@ function feedbackCard(f, me, x) {
         h('div', { class: 'replyHead' }, h('b', {}, 'For Claude'), insState,
           f.instructions_sent ? chip('sent; archived once Claude drafts the reply', 'running', f.instructions_sent) : null),
         f.instructions_log?.length ? h('details', { class: 'instrLog small' }, h('summary', { class: 'muted' }, `Earlier instructions (${f.instructions_log.length}), no longer sent`),
-          f.instructions_log.slice().reverse().map((e) => h('div', { class: 'instrOld' }, h('span', { class: 'muted' }, `${ago(e.at)}, drafted by ${e.by === 'session' ? 'the session' : e.by === 'me' ? 'you' : 'Claude'}: `), e.text))) : null,
+          f.instructions_log.slice().reverse().map((e) => h('div', { class: 'instrOld' }, h('span', { class: 'muted' }, `${ago(e.at)}, ${e.by === 'me' ? 'archived by you' : `drafted by ${e.by === 'session' ? 'the session' : 'Claude'}`}: `), e.text))) : null,
         insTa) : null,
       x.state === 'OPEN' ? h('div', { class: 'replyBox' },
         h('div', { class: 'replyHead' },
