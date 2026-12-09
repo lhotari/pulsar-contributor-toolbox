@@ -179,9 +179,11 @@ async function main() {
         const a = cur.assessment || {};
         db.update('feedback', cur.id, { assessment: db.S({ ...a, suggested: body, at: db.now() }), updated_at: db.now() });
         db.event(cur.item_id, `Suggested a reply for ${cur.author}'s ${cur.kind} beside the human's own draft (from the session)`);
+        desk.archiveInstructions(cur.id, by);
         out(`feedback ${cur.id} has a draft the human wrote; saved yours as a suggestion beside it`); return;
       }
       const f = desk.setReply(cur.id, { reply: body, resolve: o.resolve ? true : undefined, by });
+      desk.archiveInstructions(f.id, by);
       db.event(f.item_id, `Reply drafted for ${f.author}'s ${f.kind}${f.path ? ` on ${f.path}` : ''} (from the session)`);
       out(`saved the reply draft for feedback ${f.id}; it is posted only from the web UI`); return;
     }

@@ -5,7 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import * as db from './db.mjs';
-import { setReply, refresh } from './desk.mjs';
+import { setReply, refresh, archiveInstructions } from './desk.mjs';
 import { PDK } from './tmux.mjs';
 import * as git from './git.mjs';
 
@@ -64,7 +64,8 @@ export function context(id) {
     job: { id: j.id, type: j.type, dir: j.dir, instructions: j.args.instructions || null },
     item: { id: it.id, repo: it.repo, number: it.number, url: it.url, title: it.title, branch: it.branch, base: it.base_ref, head: it.head_sha, worktree: it.worktree },
     feedback: j.args.ids.map((x) => db.feedback(x)).map((f) => ({ id: f.id, kind: f.kind, path: f.path, line: f.line, url: f.url, author: f.author, outdated: !!f.outdated,
-      reviewState: f.review_state, conversation: f.conversation, myDraft: f.reply_by === 'me' ? f.reply : null, myInstructions: f.instructions || null })),
+      reviewState: f.review_state, conversation: f.conversation, myDraft: f.reply_by === 'me' ? f.reply : null,
+      currentDraft: f.reply && f.reply_by !== 'me' ? f.reply : null, myInstructions: f.instructions || null })),
     answersOut: path.join(j.dir, 'answers.json'),
   };
 }
@@ -75,6 +76,7 @@ const RULES = `For each piece of feedback decide:
 - resolve: true only for DONE when the thread is clearly settled;
 - evidence: what you checked (file:line, commit, test) — private, for me.
 When a piece of feedback has "myDraft", I wrote a reply already: keep its intent, improve it only if it is wrong.
+When a piece has "currentDraft" (a reply drafted earlier by Claude), revisit it: follow my instructions (the general ones below and the piece's own), keep what is still right, and return the revised reply.
 When a piece has "myInstructions" ("My instructions for this one" in the readable list), follow them for that piece; they override the general rules above where they differ.`;
 const FORMAT = '{"answers": [{"feedbackId", "verdict", "reply", "resolve", "plan", "evidence"}], "summary": "<two lines for me>"}';
 
@@ -126,6 +128,7 @@ export function importAnswers(id, data) {
     const assessment = { verdict, plan: a.plan || null, evidence: a.evidence || null, suggested: a.reply || null, job: j.id, at: db.now() };
     db.update('feedback', fid, { assessment: db.S(assessment) });
     if (a.reply && !(f.reply && f.reply_by === 'me')) setReply(fid, { reply: a.reply, resolve: !!a.resolve && verdict === 'DONE', by: j.args.where === 'session' ? 'session' : 'claude' });
+    if (a.reply) archiveInstructions(fid, j.args.where === 'session' ? 'session' : 'claude');
     n++;
   }
   db.update('jobs', id, { result: db.S({ ...(j.result || {}), imported: n, summary: data?.summary || null }) });

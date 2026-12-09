@@ -189,6 +189,27 @@ function replyBase(f) {
   return db.get(`SELECT last_id FROM feedback WHERE item_id = ? AND kind != 'thread' AND gone = 0 AND lower(author) = lower(?) ORDER BY last_at DESC LIMIT 1`, f.item_id, f.author)?.last_id || f.last_id;
 }
 
+/** A prompt to Claude carried these pieces' instructions: remember which text went out. */
+export function markInstructionsSent(ids) {
+  for (const id of ids || []) {
+    const f = db.feedback(id);
+    if (f.instructions?.trim()) db.update('feedback', f.id, { instructions_sent: f.instructions });
+  }
+}
+
+/**
+ * Claude drafted the reply of a piece after a prompt carried its instructions: they move to the piece's archive and
+ * are not sent again; the box is left empty for new ones (text typed after the prompt went out stays).
+ */
+export function archiveInstructions(fid, by = 'claude') {
+  const f = db.feedback(fid);
+  if (!f.instructions_sent?.trim()) return f;
+  const fields = { instructions_log: db.S([...f.instructions_log, { text: f.instructions_sent, at: db.now(), by }]), instructions_sent: null };
+  if (String(f.instructions || '').trim() === f.instructions_sent.trim()) fields.instructions = null;
+  db.update('feedback', f.id, fields);
+  return db.feedback(f.id);
+}
+
 /** "Handled" (no reply needed): holds until someone writes again. */
 export function markHandled(fid, handled = true) {
   const f = db.feedback(fid);

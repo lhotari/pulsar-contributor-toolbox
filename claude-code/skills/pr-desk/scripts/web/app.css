@@ -286,3 +286,5 @@ main { min-width: 0; }
 .codeHead { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 4px 8px; background: var(--soft); border-bottom: 1px solid var(--line); }
 .codeView .snippet { border-bottom: none; max-height: 480px; overflow: auto; }
 .codeView .snippet .hl { background: var(--info-bg); }
+.instrLog { margin: 0 0 4px; }
+.instrOld { white-space: pre-wrap; padding: 3px 8px; border-left: 3px solid var(--line); margin: 3px 0; }

@@ -103,6 +103,7 @@ export const ACTIONS = {
     const where = a.where || db.setting('answersIn') || 'session';
     const jid = jobs.enqueue(id, 'answers', { ids: (a.ids || []).map(Number), instructions: a.instructions || null, where });
     const j = jobs.job(jid);
+    desk.markInstructionsSent(j.args.ids);
     if (where !== 'session' || j.status !== 'queued') return { job: jid, where: j.args.where || 'headless' };
     db.update('jobs', jid, { status: 'running', started_at: db.now() });
     try { await ACTIONS.send({ id, text: jobs.sessionPrompt(j) }); } catch (e) { jobs.finish(jid, 'failed', { error: e.message }); throw e; }
@@ -185,6 +186,8 @@ export const ACTIONS = {
     const r = tmux.windowAlive(db.item(id).tmux_window, id) ? await tmux.send(id, text, { force: !!a.force }) : await ACTIONS.open({ id, prompt: text });
     // Comments on the local changes that went out with this text.
     if (a.comments?.length) { changes.markSent(a.comments); db.event(id, `Sent ${a.comments.length} comment(s) on the local changes to the Claude session`); }
+    // Feedback whose instructions went out with this text (archived once Claude drafts their replies).
+    if (a.feedback?.length) desk.markInstructionsSent(a.feedback.map(Number));
     return r;
   },
   // Comments on the local changes (the Changes tab)

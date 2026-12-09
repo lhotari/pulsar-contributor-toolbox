@@ -78,6 +78,8 @@ CREATE TABLE IF NOT EXISTS feedback (
   resolve INTEGER NOT NULL DEFAULT 0,   -- resolve the thread after posting
   assessment TEXT,                      -- JSON {verdict, plan, evidence} from Claude
   instructions TEXT,                    -- my instructions to Claude for this piece (private; sent with its prompts)
+  instructions_sent TEXT,               -- the instructions a prompt carried, until Claude drafts the reply
+  instructions_log TEXT,                -- JSON [{text, at, by}]: earlier instructions, archived once Claude drafted on them
   posted_url TEXT, posted_at TEXT, error TEXT,
   gone INTEGER NOT NULL DEFAULT 0,      -- no longer on GitHub
   seq INTEGER NOT NULL DEFAULT 0,
@@ -131,7 +133,7 @@ export function open() {
   const cols = new Set(handle.prepare('PRAGMA table_info(items)').all().map((c) => c.name));
   if (!cols.has('claude_cwd')) handle.exec('ALTER TABLE items ADD COLUMN claude_cwd TEXT');
   const fcols = new Set(handle.prepare('PRAGMA table_info(feedback)').all().map((c) => c.name));
-  for (const [c, t] of [['instructions', 'TEXT'], ['reply_at', 'TEXT'], ['start_line', 'INTEGER'], ['side', 'TEXT'], ['line_commit', 'TEXT']]) if (!fcols.has(c)) handle.exec(`ALTER TABLE feedback ADD COLUMN ${c} ${t}`);
+  for (const [c, t] of [['instructions', 'TEXT'], ['instructions_sent', 'TEXT'], ['instructions_log', 'TEXT'], ['reply_at', 'TEXT'], ['start_line', 'INTEGER'], ['side', 'TEXT'], ['line_commit', 'TEXT']]) if (!fcols.has(c)) handle.exec(`ALTER TABLE feedback ADD COLUMN ${c} ${t}`);
   return handle;
 }
 
@@ -186,7 +188,7 @@ export function itemByBranch(repoSlug, branch) {
 export function feedback(id) {
   const f = get('SELECT * FROM feedback WHERE id = ?', Number(id));
   if (!f) throw new Error(`no feedback ${id}`);
-  return { ...f, conversation: J(f.conversation, []), assessment: J(f.assessment) };
+  return { ...f, conversation: J(f.conversation, []), assessment: J(f.assessment), instructions_log: J(f.instructions_log, []) };
 }
 export const feedbackOf = (itemId, { gone = false } = {}) =>
   all(`SELECT id FROM feedback WHERE item_id = ? ${gone ? '' : 'AND gone = 0'} ORDER BY seq, id`, itemId).map((r) => feedback(r.id));

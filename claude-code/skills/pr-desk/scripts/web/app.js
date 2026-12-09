@@ -365,7 +365,7 @@ function feedbackCard(f, me, x) {
   // My instructions to Claude for this piece: saved as you type, sent with "Draft answers" and "Address in session…".
   const insState = h('span', { class: 'saveState' });
   const insTa = h('textarea', { class: 'fbInstr', rows: Math.min(8, Math.max(1, String(f.instructions || '').split('\n').length)), value: f.instructions || '',
-    placeholder: 'Instructions for Claude on this comment (optional, private)',
+    placeholder: f.instructions_log?.length || f.reply ? 'New instructions for revisiting this reply (optional, private)' : 'Instructions for Claude on this comment (optional, private)',
     oninput: (e) => { e.target.rows = Math.min(8, Math.max(1, e.target.value.split('\n').length)); f.instructions = e.target.value; scheduleSave(f.id, { instructions: e.target.value }, insState); },
     onblur: () => flushSave(f.id) });
   return h('div', { class: `card${S.sel.has(f.id) ? ' sel' : ''}${f.needs === 'none' && !f.reply ? ' off' : ''}`, id: `fb-${f.id}` },
@@ -391,7 +391,12 @@ function feedbackCard(f, me, x) {
         a.suggested && a.suggested !== f.reply ? h('div', {}, h('b', {}, 'Suggested reply: '), md(a.suggested),
           h('button', { class: 'small', onclick: () => { ta.value = a.suggested; ta.dispatchEvent(new Event('input')); } }, 'Use it')) : null) : null,
       f.error ? h('div', { class: 'lintBox' }, f.error) : null,
-      x.state === 'OPEN' ? h('div', { class: 'fbInstrBox' }, h('div', { class: 'replyHead' }, h('b', {}, 'For Claude'), insState), insTa) : null,
+      x.state === 'OPEN' ? h('div', { class: 'fbInstrBox' },
+        h('div', { class: 'replyHead' }, h('b', {}, 'For Claude'), insState,
+          f.instructions_sent ? chip('sent; archived once Claude drafts the reply', 'running', f.instructions_sent) : null),
+        f.instructions_log?.length ? h('details', { class: 'instrLog small' }, h('summary', { class: 'muted' }, `Earlier instructions (${f.instructions_log.length}), no longer sent`),
+          f.instructions_log.slice().reverse().map((e) => h('div', { class: 'instrOld' }, h('span', { class: 'muted' }, `${ago(e.at)}, drafted by ${e.by === 'session' ? 'the session' : e.by === 'me' ? 'you' : 'Claude'}: `), e.text))) : null,
+        insTa) : null,
       x.state === 'OPEN' ? h('div', { class: 'replyBox' },
         h('div', { class: 'replyHead' },
           h('b', {}, 'Reply'), stateEl,
@@ -438,9 +443,9 @@ function renderFeedback(body, v) {
     !job && lastJob?.status === 'done' && lastJob.result?.summary ? h('div', { class: 'small muted' }, `Claude (job ${lastJob.id}, ${ago(lastJob.finished_at)}): ${lastJob.result.summary}`) : null,
     x.state === 'OPEN' ? h('div', { class: 'instrBox' }, ins) : null,
     h('div', { class: 'toolbar' },
-      h('button', { title: S.state.settings.answersIn === 'headless'
-        ? 'A headless Claude reads the code in the worktree and drafts a reply (and a plan when code must change) for the selected feedback, or all that needs your answer. Your own drafts are kept.'
-        : 'The PR\'s Claude session (the conversation that made the changes; resumed when no window is open) drafts a reply for the selected feedback, or all that needs your answer, and imports them here. Your own drafts are kept; nothing is posted.',
+      h('button', { title: `${S.state.settings.answersIn === 'headless'
+        ? 'A headless Claude reads the code in the worktree and drafts a reply (and a plan when code must change) for the selected feedback, or all that needs your answer.'
+        : 'The PR\'s Claude session (the conversation that made the changes; resumed when no window is open) drafts a reply for the selected feedback, or all that needs your answer, and imports them here.'} A reply Claude drafted earlier is revisited following the instructions (the box above and each card's "For Claude"); your own drafts are kept; nothing is posted.`,
         disabled: !!job || x.state !== 'OPEN', onclick: (e) => run(S.state.settings.answersIn === 'headless' ? 'Claude is drafting the answers' : 'Sent to the Claude session', () => action('answers', { id: x.id, ids: [...S.sel], instructions: instructions() }), e.target).then(() => { consumed(); renderItem(main, x.id); }) }, 'Draft answers with Claude'),
       h('button', { title: 'Type a prompt into the PR\'s Claude session to make the code changes for the selected feedback and draft the replies',
         onclick: () => (S.sel.size ? openSend(x, 'address', { text: instructions(), onSent: consumed }) : toast('Select the feedback to address first', true)) }, 'Address in session…'),
@@ -515,7 +520,7 @@ async function openSend(x, presetKind, opts = {}) {
   $('#sendCancel').onclick = () => d.close();
   $('#sendGo').onclick = async (e) => {
     if (!ta.value.trim()) return toast('Nothing to send', true);
-    await run((r) => (r?.started ? 'Claude started; the text is typed in once it is ready' : 'Sent to the session'), () => action('send', { id: x.id, text: ta.value, comments: sel.value === 'revisit' ? presetIds() : null }), e.target);
+    await run((r) => (r?.started ? 'Claude started; the text is typed in once it is ready' : 'Sent to the session'), () => action('send', { id: x.id, text: ta.value, comments: sel.value === 'revisit' ? presetIds() : null, feedback: ['address', 'refresh-replies'].includes(sel.value) ? presetIds() : null }), e.target);
     storage(key, null); opts.onSent?.(); d.close(); renderItem($('#main'), x.id, { keepScroll: true });
   };
   d.showModal();

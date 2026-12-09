@@ -370,3 +370,39 @@ test('"update drafts to the changes": the prompt lists the selected drafts with 
   desk.setReply(f.id, { reply: '' });
   assert.equal(db.feedback(f.id).reply_at, null);
 });
+
+test('a piece\'s instructions are archived once Claude drafts on them; a revisit sees the earlier draft', () => {
+  const jobsP = import('../scripts/lib/jobs.mjs');
+  return jobsP.then((jobs) => {
+    const one = db.itemByPr('o/r', 1);
+    const [f, g] = db.feedbackOf(one.id).filter((x) => !x.gone);
+    desk.setReply(f.id, { reply: 'First take.', by: 'session' });
+    desk.setReply(f.id, { instructions: 'Say it shorter.' });
+    // The prompt carries them; then Claude drafts (as `pdk reply` from the session does).
+    desk.markInstructionsSent([f.id, g.id]);
+    assert.equal(db.feedback(f.id).instructions_sent, 'Say it shorter.');
+    assert.equal(db.feedback(g.id).instructions_sent, null, 'nothing to send for a piece without instructions');
+    const jid = jobs.enqueue(one.id, 'answers', { ids: [f.id], where: 'session' });
+    const ctx = jobs.context(jid);
+    assert.equal(ctx.feedback[0].currentDraft, 'First take.', 'the revisit sees the earlier draft');
+    assert.equal(ctx.feedback[0].myInstructions, 'Say it shorter.');
+    assert.match(jobs.sessionPrompt(jobs.job(jid)), /"currentDraft".*revisit it/);
+    desk.setReply(f.id, { instructions: 'Say it shorter.\nAnd cite the test.' });  // typed after the prompt went out
+    jobs.importAnswers(jid, { answers: [{ feedbackId: f.id, verdict: 'EXPLAIN', reply: 'Shorter.' }] });
+    let now = db.feedback(f.id);
+    assert.equal(now.reply, 'Shorter.');
+    assert.deepEqual(now.instructions_log.map((e) => [e.text, e.by]), [['Say it shorter.', 'session']]);
+    assert.equal(now.instructions, 'Say it shorter.\nAnd cite the test.', 'text typed after sending stays');
+    assert.equal(now.instructions_sent, null);
+    jobs.cancel(jid);
+    // Sent and drafted again with nothing new typed: the box is left empty, and nothing old goes out again.
+    desk.markInstructionsSent([f.id]);
+    const r = spawnSync(process.execPath, [path.join(HERE, '../scripts/pdk.mjs'), 'reply', String(f.id), '--body', 'Shorter, with the test.'], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    now = db.feedback(f.id);
+    assert.equal(now.instructions, null);
+    assert.equal(now.instructions_log.length, 2);
+    assert.doesNotMatch(work.feedbackText(one.id, { ids: [f.id] }), /My instructions for this one/);
+    desk.setReply(f.id, { reply: '' });
+  });
+});
