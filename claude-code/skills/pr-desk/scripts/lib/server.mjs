@@ -154,6 +154,9 @@ export const ACTIONS = {
     const r = git.push(db.repo(it.repo), it, { force: !!a.force });
     db.event(it.id, `Pushed ${r.branch} (${r.sha.slice(0, 10)}) to ${r.remote}${a.force ? ' with --force-with-lease' : ''}`);
     await desk.syncItem(it.id).catch(() => {});
+    // GitHub reports the new head a few seconds late: a sync right after the push can still read the old one, and
+    // the Branch tab would keep offering Push (pressing it again pushes the same commit). The push is the truth.
+    if (it.number && db.item(it.id).head_sha !== r.sha) db.update('items', it.id, { head_sha: r.sha });
     return r;
   },
   pull: (a) => {

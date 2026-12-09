@@ -406,3 +406,17 @@ test('a piece\'s instructions are archived once Claude drafts on them; a revisit
     desk.setReply(f.id, { reply: '' });
   });
 });
+
+test('after a push the Branch tab no longer offers Push, though GitHub still reports the old head', async () => {
+  const { ACTIONS } = await import('../scripts/lib/server.mjs');
+  const one = db.itemByPr('o/r', 1);
+  const wt = one.worktree; const before = sh(wt, 'rev-parse', 'HEAD'); const known = one.head_sha;
+  fs.writeFileSync(path.join(wt, 'pushed.txt'), 'x\n'); sh(wt, 'add', 'pushed.txt'); sh(wt, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'more');
+  const head = sh(wt, 'rev-parse', 'HEAD');
+  db.update('items', one.id, { head_sha: before });
+  assert.equal(git.status(db.repo('o/r'), db.item(one.id)).ahead, 1);
+  await ACTIONS.push({ id: one.id });  // its sync reads the fake GitHub, which never learns the new head
+  assert.equal(db.item(one.id).head_sha, head);
+  assert.equal(git.status(db.repo('o/r'), db.item(one.id)).ahead, 0, 'nothing left to push');
+  sh(wt, 'reset', '-q', '--hard', before); db.update('items', one.id, { head_sha: known });
+});
