@@ -264,7 +264,7 @@ async function renderBoard(main) {
 async function loadItem(id) { S.item = await api(`item?id=${id}`); return S.item; }
 async function renderItem(main, id, { keepScroll = false } = {}) {
   const y = window.scrollY;
-  if (!S.item || S.item.item.id !== id) { S.sel = new Set(); S.noPost = new Set(); S.expanded = new Set(); S.showAll = false; S.chg = freshChg(); S.changes = null; }
+  if (!S.item || S.item.item.id !== id) { S.sel = new Set(); S.selSeen = new Set(); S.noPost = new Set(); S.expanded = new Set(); S.showAll = false; S.chg = freshChg(); S.changes = null; }
   const v = await loadItem(id); const x = v.item;
   const tabs = [['feedback', `Feedback${x.answer ? ` (${x.answer})` : ''}`], ['changes', `Changes${x.comments ? ` (${x.comments})` : ''}`], ['branch', 'Branch & CI'], ['session', 'Session'], ['activity', 'Activity']];
   // A refresh reads the diff before redrawing (no flash, the scroll stays); the first visit draws the page first.
@@ -388,6 +388,15 @@ function updateFootbar() {
 function renderFeedback(body, v) {
   const x = v.item; const me = S.state.login; const main = $('#main');
   const fb = v.feedback.filter((f) => S.showAll || f.needs !== 'none' || f.reply || S.sel.has(f.id));
+  // Everything shown starts selected (also feedback that arrives later); unticking one is remembered.
+  for (const f of fb) if (!S.selSeen.has(f.id)) { S.selSeen.add(f.id); S.sel.add(f.id); }
+  const insKey = `pdk-instr-${x.id}`;
+  const ins = h('textarea', { id: 'claudeInstr', rows: 2, value: storage(insKey) || '', placeholder: 'Instructions for Claude (optional), sent with "Draft answers with Claude" and "Address in session…": how to answer, what to change or keep, what to check first',
+    oninput: (e) => { e.target.rows = Math.min(10, Math.max(2, e.target.value.split('\n').length + 1)); storage(insKey, e.target.value.trim() ? e.target.value : null); } });
+  ins.rows = Math.min(10, Math.max(2, ins.value.split('\n').length + 1));
+  const instructions = () => ins.value.trim() || null;
+  const consumed = () => { storage(insKey, null); };
+  const setAll = (on) => { for (const f of fb) { if (on) S.sel.add(f.id); else S.sel.delete(f.id); } renderItem(main, x.id, { keepScroll: true }); };
   const hiddenN = v.feedback.length - fb.length;
   const job = v.jobs.find((j) => ['queued', 'running'].includes(j.status));
   const lastJob = v.jobs.find((j) => j.type === 'answers');
@@ -400,14 +409,17 @@ function renderFeedback(body, v) {
       h('button', { class: 'small ghost', onclick: () => run('Cancelled', () => action('cancel-job', { job: job.id })).then(() => renderItem(main, x.id)) }, 'Cancel')) : null,
     !job && lastJob?.status === 'failed' ? h('div', { class: 'lintBox' }, `The last drafting job failed: ${lastJob.result?.error || ''} `, h('button', { class: 'small', onclick: () => showLog(lastJob.id) }, 'Log')) : null,
     !job && lastJob?.status === 'done' && lastJob.result?.summary ? h('div', { class: 'small muted' }, `Claude (job ${lastJob.id}, ${ago(lastJob.finished_at)}): ${lastJob.result.summary}`) : null,
+    x.state === 'OPEN' ? h('div', { class: 'instrBox' }, ins) : null,
     h('div', { class: 'toolbar' },
       h('button', { title: S.state.settings.answersIn === 'headless'
         ? 'A headless Claude reads the code in the worktree and drafts a reply (and a plan when code must change) for the selected feedback, or all that needs your answer. Your own drafts are kept.'
         : 'The PR\'s Claude session (the conversation that made the changes; resumed when no window is open) drafts a reply for the selected feedback, or all that needs your answer, and imports them here. Your own drafts are kept; nothing is posted.',
-        disabled: !!job || x.state !== 'OPEN', onclick: (e) => { const ins = prompt('Anything Claude should know when drafting? (optional)', ''); if (ins === null) return; run(S.state.settings.answersIn === 'headless' ? 'Claude is drafting the answers' : 'Sent to the Claude session', () => action('answers', { id: x.id, ids: [...S.sel], instructions: ins || null }), e.target).then(() => renderItem(main, x.id)); } }, 'Draft answers with Claude'),
+        disabled: !!job || x.state !== 'OPEN', onclick: (e) => run(S.state.settings.answersIn === 'headless' ? 'Claude is drafting the answers' : 'Sent to the Claude session', () => action('answers', { id: x.id, ids: [...S.sel], instructions: instructions() }), e.target).then(() => { consumed(); renderItem(main, x.id); }) }, 'Draft answers with Claude'),
       h('button', { title: 'Type a prompt into the PR\'s Claude session to make the code changes for the selected feedback and draft the replies',
-        onclick: () => (S.sel.size ? openSend(x, 'address') : toast('Select the feedback to address first', true)) }, 'Address in session…'),
+        onclick: () => (S.sel.size ? openSend(x, 'address', { text: instructions(), onSent: consumed }) : toast('Select the feedback to address first', true)) }, 'Address in session…'),
       h('span', { id: 'selInfo', class: 'small muted' }),
+      fb.length ? h('button', { class: 'small ghost', disabled: fb.every((f) => S.sel.has(f.id)), onclick: () => setAll(true) }, 'Select all') : null,
+      fb.length ? h('button', { class: 'small ghost', disabled: !fb.some((f) => S.sel.has(f.id)), onclick: () => setAll(false) }, 'Unselect all') : null,
       h('span', { class: 'grow' }),
       hiddenN || S.showAll ? h('label', { class: 'toggle small' }, h('input', { type: 'checkbox', checked: S.showAll, onchange: (e) => { S.showAll = e.target.checked; renderItem(main, x.id, { keepScroll: true }); } }), `show answered/resolved (${hiddenN || 'all'})`) : null),
     fb.length ? fb.map((f) => feedbackCard(f, me, x)) : h('div', { class: 'empty' }, x.state === 'LOCAL' ? '' : 'No feedback waits on you.'),
@@ -465,7 +477,7 @@ async function openSend(x, presetKind, opts = {}) {
   const presetIds = () => (sel.value === 'revisit' ? opts.comments || (S.changes?.comments || []).filter((c) => c.state === 'draft').map((c) => c.id) : [...S.sel]);
   const fill = async () => {
     if (!sel.value) { ta.value = storage(key) || ''; return; }
-    try { ta.value = (await api(`preset?id=${x.id}&kind=${sel.value}&ids=${presetIds().join(',')}`)).text; } catch (e) { ta.value = ''; toast(e.message, true); }
+    try { ta.value = (await api(`preset?id=${x.id}&kind=${sel.value}&ids=${presetIds().join(',')}${opts.text ? `&text=${encodeURIComponent(opts.text)}` : ''}`)).text; } catch (e) { ta.value = ''; toast(e.message, true); }
   };
   sel.value = presetKind || ''; await fill();
   sel.onchange = fill;
@@ -474,7 +486,7 @@ async function openSend(x, presetKind, opts = {}) {
   $('#sendGo').onclick = async (e) => {
     if (!ta.value.trim()) return toast('Nothing to send', true);
     await run((r) => (r?.started ? 'Claude started; the text is typed in once it is ready' : 'Sent to the session'), () => action('send', { id: x.id, text: ta.value, comments: sel.value === 'revisit' ? presetIds() : null }), e.target);
-    storage(key, null); d.close(); renderItem($('#main'), x.id, { keepScroll: true });
+    storage(key, null); opts.onSent?.(); d.close(); renderItem($('#main'), x.id, { keepScroll: true });
   };
   d.showModal();
 }

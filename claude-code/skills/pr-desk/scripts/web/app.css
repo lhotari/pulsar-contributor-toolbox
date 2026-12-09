@@ -275,3 +275,5 @@ main { min-width: 0; }
 .chgNote .md p:last-child { margin-bottom: 0; }
 .chgElsewhere { margin-bottom: 12px; }
 .diffHead .twisty { padding: 0 5px; }
+.instrBox { margin: 4px 0 8px; }
+.instrBox textarea { font: 13.5px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }

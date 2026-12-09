@@ -233,7 +233,7 @@ export function serve({ port = null, open = false } = {}) {
         if (ep === 'changes') { const it = db.item(num(q.id)); return send(200, { ...changes.localDiff(db.repo(it.repo), it, q.scope || 'local'), comments: changes.comments(it.id) }); }
         if (ep === 'change-comments') return send(200, changes.comments(num(q.id)));
         if (ep === 'peek') return send(200, tmux.peek(num(q.id), num(q.lines || 80)));
-        if (ep === 'preset') return send(200, { text: work.preset(num(q.id), q.kind, { ids: (q.ids || '').split(',').filter(Boolean).map(Number) }) });
+        if (ep === 'preset') return send(200, { text: work.preset(num(q.id), q.kind, { ids: (q.ids || '').split(',').filter(Boolean).map(Number), text: q.text || '' }) });
         if (ep === 'discover') return send(200, work.discover());
         if (ep === 'candidates') return send(200, await G.reposWithMyPrs(await G.login()));
         if (ep === 'events') return send(200, db.all('SELECT e.*, i.repo, i.number, i.branch FROM events e LEFT JOIN items i ON i.id = e.item_id ORDER BY e.id DESC LIMIT 300'));

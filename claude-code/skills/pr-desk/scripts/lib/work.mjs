@@ -151,7 +151,8 @@ export function preset(id, kind, { ids = [], text = '' } = {}) {
     const list = ids.map((x) => db.feedback(x)).filter((f) => f.item_id === it.id);
     if (!list.length) throw new Error('tick the feedback to address first');
     const items = list.map((f) => `- ${f.id}: ${f.author} on ${f.kind === 'thread' ? `${f.path}${f.line ? `:${f.line}` : ''}` : f.kind}: "${ex(f.conversation[f.conversation.length - 1]?.body, 160)}"${f.assessment?.plan ? ` (plan: ${ex(f.assessment.plan, 200)})` : ''}`);
-    return `Address this review feedback on ${db.label(it)} (read each whole with \`node ${PDK} feedback i${id} --ids ${list.map((f) => f.id).join(',')}\`):\n${items.join('\n')}\n\nMake the changes in this worktree, one commit per concern, and run the closest tests. Then draft a reply for each with \`node ${PDK} reply <id> --body-file <file>\` (add --resolve when the change settles the point); say what changed and where. Don't push and don't post on GitHub: I review the replies and push from the desk.${extra}`;
+    const mine = text?.trim() ? `\n\nMy instructions:\n${text.trim()}` : '';
+    return `Address this review feedback on ${db.label(it)} (read each whole with \`node ${PDK} feedback i${id} --ids ${list.map((f) => f.id).join(',')}\`):\n${items.join('\n')}\n\nMake the changes in this worktree, one commit per concern, and run the closest tests. Then draft a reply for each with \`node ${PDK} reply <id> --body-file <file>\` (add --resolve when the change settles the point); say what changed and where. Don't push and don't post on GitHub: I review the replies and push from the desk.${mine}`;
   }
   if (kind === 'ci') {
     const f = it.facts?.checks?.failing || [];
