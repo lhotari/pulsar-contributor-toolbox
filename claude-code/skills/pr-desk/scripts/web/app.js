@@ -102,7 +102,7 @@ const short = (it) => (it.number ? `#${it.number}` : `L${it.id}`);
 
 // --- state ---
 const S = { state: null, items: [], lane: storage('pdk-lane') || 'active', filter: '', view: null, tab: storage('pdk-tab') || 'feedback',
-  sel: new Set(), noPost: new Set(), expanded: new Set(), showAll: false, saves: new Map(), inflight: new Map(), peekTimer: null, item: null,
+  sel: new Set(), noPost: new Set(), expanded: new Set(), snips: {}, snipWide: new Set(), showAll: false, saves: new Map(), inflight: new Map(), peekTimer: null, item: null,
   chg: null, changes: null };
 // The Changes tab: the diff scope, the line a new comment is being written on (and its text), comments being edited.
 const freshChg = () => ({ scope: storage('pdk-chg-scope') || 'local', newAt: null, newText: '', editing: new Map(), showDone: false, collapsed: new Set(), open: new Set() });
@@ -268,6 +268,8 @@ async function renderItem(main, id, { keepScroll = false } = {}) {
   const v = await loadItem(id); const x = v.item;
   const tabs = [['feedback', `Feedback${x.answer ? ` (${x.answer})` : ''}`], ['changes', `Changes${x.comments ? ` (${x.comments})` : ''}`], ['branch', 'Branch & CI'], ['session', 'Session'], ['activity', 'Activity']];
   // A refresh reads the diff before redrawing (no flash, the scroll stays); the first visit draws the page first.
+  // The code each review thread is about, read in the worktree.
+  S.snips = S.tab === 'feedback' && x.worktreeFull && !x.worktreeMissing ? await api(`snippets?id=${x.id}`).catch(() => ({})) : {};
   const chgReady = S.tab === 'changes' && S.changes?.itemId === x.id;
   if (chgReady) await loadChanges(x);
   if (!tabs.some(([t]) => t === S.tab)) S.tab = 'feedback';
@@ -335,6 +337,21 @@ function msgView(c, me) {
     h('div', { class: 'who' }, h('b', {}, c.author), ' · ', c.url ? ext(c.url, ago(c.at)) : ago(c.at)), md(c.body));
 }
 
+/** The lines a review thread is about (with some context; "more" widens it), and where they are in the worktree now. */
+function codeView(f, x) {
+  const s = S.snips?.[f.id]; if (!s) return null;
+  const wide = S.snipWide.has(f.id); const ctx = wide ? 20 : 3;
+  const lines = s.lines.filter((l) => l.no >= s.start - ctx && l.no <= s.end + ctx);
+  const width = String(lines[lines.length - 1]?.no || 0).length;
+  const loc = s.local.at === s.start ? null : s.local.at ? chip(`now at line ${s.local.at}${s.end > s.start ? `–${s.local.at + s.end - s.start}` : ''} in the worktree`, 'info')
+    : s.local.missing ? chip('the file is gone from the worktree', 'warn') : chip('changed in the worktree', 'warn', 'These lines no longer read the same in the worktree');
+  return h('div', { class: 'codeView' },
+    h('div', { class: 'codeHead small' }, h('span', { class: 'mono' }, `${s.path.split('/').pop()}:${s.start === s.end ? s.start : `${s.start}–${s.end}`}`),
+      h('span', { class: 'muted' }, `at ${s.from}`), loc, h('span', { class: 'grow' }),
+      s.lines.length > lines.length || wide ? h('button', { class: 'small ghost', onclick: () => { if (wide) S.snipWide.delete(f.id); else S.snipWide.add(f.id); renderItem($('#main'), x.id, { keepScroll: true }); } }, wide ? 'less' : 'more context') : null),
+    h('pre', { class: 'snippet' }, lines.map((l) => h('div', { class: l.no >= s.start && l.no <= s.end ? 'hl' : '' }, `${String(l.no).padStart(width)}  ${l.text}`))));
+}
+
 function feedbackCard(f, me, x) {
   const main = $('#main');
   const conv = f.conversation; const expanded = S.expanded.has(f.id);
@@ -345,6 +362,12 @@ function feedbackCard(f, me, x) {
     oninput: (e) => { scheduleSave(f.id, { reply: e.target.value }, stateEl); f.reply = e.target.value; updateFootbar(); }, onblur: () => flushSave(f.id) });
   const a = f.assessment;
   const posted = f.posted_at && !f.reply;
+  // My instructions to Claude for this piece: saved as you type, sent with "Draft answers" and "Address in session…".
+  const insState = h('span', { class: 'saveState' });
+  const insTa = h('textarea', { class: 'fbInstr', rows: Math.min(8, Math.max(1, String(f.instructions || '').split('\n').length)), value: f.instructions || '',
+    placeholder: 'Instructions for Claude on this comment (optional, private)',
+    oninput: (e) => { e.target.rows = Math.min(8, Math.max(1, e.target.value.split('\n').length)); f.instructions = e.target.value; scheduleSave(f.id, { instructions: e.target.value }, insState); },
+    onblur: () => flushSave(f.id) });
   return h('div', { class: `card${S.sel.has(f.id) ? ' sel' : ''}${f.needs === 'none' && !f.reply ? ' off' : ''}`, id: `fb-${f.id}` },
     h('div', { class: 'cardHead' },
       h('input', { type: 'checkbox', title: 'Select (for "Draft with Claude" and "Send to session")', checked: S.sel.has(f.id), onchange: (e) => { if (e.target.checked) S.sel.add(f.id); else S.sel.delete(f.id); e.target.closest('.card').classList.toggle('sel', e.target.checked); updateFootbar(); } }),
@@ -355,6 +378,7 @@ function feedbackCard(f, me, x) {
       posted ? ext(f.posted_url, chip('replied', 'posted')) : null,
       h('span', { class: 'grow' }), h('span', { class: 'muted' }, ago(f.last_at))),
     h('div', { class: 'cardBody' },
+      codeView(f, x),
       h('div', { class: 'conv' }, hidden
         ? [msgView(conv[0], me), h('button', { class: 'older', onclick: () => { S.expanded.add(f.id); renderItem(main, x.id, { keepScroll: true }); } }, `show ${hidden} more`), msgView(conv[conv.length - 1], me)]
         : conv.map((c) => msgView(c, me))),
@@ -365,6 +389,7 @@ function feedbackCard(f, me, x) {
         a.suggested && a.suggested !== f.reply ? h('div', {}, h('b', {}, 'Suggested reply: '), md(a.suggested),
           h('button', { class: 'small', onclick: () => { ta.value = a.suggested; ta.dispatchEvent(new Event('input')); } }, 'Use it')) : null) : null,
       f.error ? h('div', { class: 'lintBox' }, f.error) : null,
+      x.state === 'OPEN' ? h('div', { class: 'fbInstrBox' }, h('div', { class: 'replyHead' }, h('b', {}, 'For Claude'), insState), insTa) : null,
       x.state === 'OPEN' ? h('div', { class: 'replyBox' },
         h('div', { class: 'replyHead' },
           h('b', {}, 'Reply'), stateEl,

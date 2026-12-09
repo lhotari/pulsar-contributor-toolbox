@@ -3,6 +3,7 @@
 // them to the item's Claude session, which revises the changes and marks each comment done with a note.
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import * as db from './db.mjs';
 import * as git from './git.mjs';
 import { parseDiff } from './prt.mjs';
@@ -158,4 +159,61 @@ export function commentsText(itemId, { all = false } = {}) {
   const list = comments(itemId, { all });
   if (!list.length) return 'No comments on the local changes.\n';
   return list.map((c) => [`## Comment ${c.id} (${c.state}): ${where(c)}`, c.code ? `\`\`\`diff\n${c.code}\n\`\`\`` : null, c.body, c.note ? `Note: ${c.note}` : null].filter(Boolean).join('\n\n')).join('\n\n') + '\n';
+}
+
+// --- the code a review thread is about ------------------------------------------------------------------------------
+
+/** A file's content at a commit, untrimmed (git.git trims, which would eat the first line's indentation). */
+function showFile(cwd, sha, file) {
+  const r = spawnSync('git', ['-C', cwd, 'show', `${sha}:${file}`], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  return r.status === 0 ? r.stdout : null;
+}
+
+/**
+ * For each review thread of the item, the lines it is about with `ctx` lines around them, read in the worktree's
+ * repository at the commit the reviewer commented on (the PR head; for an outdated thread the commit it was made on;
+ * for a comment on removed lines the base), and where those lines are in the worktree now.
+ * {feedbackId: {path, start, end, from, lines: [{no, text}], local: {at} | {changed} | {missing}}}
+ */
+export function threadSnippets(repo, it, { ctx = 20 } = {}) {
+  const wt = it.worktree;
+  if (!wt || !fs.existsSync(wt)) return {};
+  const up = repo.upstream_remote || git.remoteFor(repo.checkout, repo.slug);
+  const baseRef = up ? `${up}/${it.base_ref || repo.config?.baseBranch || 'master'}` : null;
+  const out = {};
+  for (const f of db.feedbackOf(it.id)) {
+    if (f.kind !== 'thread' || !f.path || !f.line) continue;
+    let sha = f.line_commit || it.head_sha; let text = null; let from = null;
+    if (sha && hasCommit(wt, sha)) {
+      let label = f.line_commit ? `commit ${sha.slice(0, 10)}, where the now outdated thread was made` : `the PR head ${sha.slice(0, 10)}`;
+      if (f.side === 'LEFT' && baseRef) {
+        const mb = git.git(wt, ['merge-base', sha, baseRef]);
+        if (mb.ok) { sha = mb.out; label = `the base ${sha.slice(0, 10)} (a comment on removed lines)`; }
+      }
+      text = showFile(wt, sha, f.path); from = label;
+    }
+    let local = null;
+    try { local = fs.readFileSync(path.join(wt, f.path), 'utf8'); } catch { /* deleted or moved locally */ }
+    if (text == null) { if (local == null) continue; text = local; from = 'the worktree (the commit commented on is not in the local repository)'; }
+    const all = text.split('\n');
+    if (f.line > all.length) continue;
+    const end = f.line; const start = Math.max(1, Math.min(f.start_line || end, end));
+    const lo = Math.max(1, start - ctx); const hi = Math.min(all.length, end + ctx);
+    const want = all.slice(start - 1, end);
+    let where;
+    if (local == null) where = { missing: true };
+    else {
+      const w = local.split('\n');
+      const matchAt = (i) => want.every((l, k) => w[i + k] === l);
+      if (matchAt(start - 1)) where = { at: start };
+      else {
+        // The nearest place the same lines are now (they move when lines are added or removed above).
+        let best = -1;
+        for (let i = 0; i + want.length <= w.length; i++) if (matchAt(i) && (best < 0 || Math.abs(i - (start - 1)) < Math.abs(best - (start - 1)))) best = i;
+        where = best >= 0 ? { at: best + 1 } : { changed: true };
+      }
+    }
+    out[f.id] = { path: f.path, start, end, from, side: f.side || 'RIGHT', lines: all.slice(lo - 1, hi).map((t, i) => ({ no: lo + i, text: t })), local: where };
+  }
+  return out;
 }

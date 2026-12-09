@@ -318,3 +318,37 @@ test('changes: the local diff (unpushed, uncommitted, untracked), comments on it
     fs.writeFileSync(path.join(CLAUDE_WT, 'a.txt'), before); fs.rmSync(path.join(CLAUDE_WT, 'fresh.txt'));
   }
 });
+
+test('instructions for one piece of feedback reach the address prompt, pdk feedback and the drafting job', async () => {
+  const jobs = await import('../scripts/lib/jobs.mjs');
+  const one = db.itemByPr('o/r', 1);
+  const [f, g] = db.feedbackOf(one.id).filter((x) => !x.gone);
+  desk.setReply(f.id, { instructions: 'Keep the ack for corrupt payloads.' });
+  assert.equal(db.feedback(f.id).instructions, 'Keep the ack for corrupt payloads.');
+  assert.match(work.preset(one.id, 'address', { ids: [f.id, g.id], text: 'Check the base first.' }), /My instructions for this one: Keep the ack for corrupt payloads\.[\s\S]*My instructions:\nCheck the base first\.$/);
+  assert.match(work.feedbackText(one.id, { ids: [f.id] }), /My instructions for this one: Keep the ack/);
+  const jid = jobs.enqueue(one.id, 'answers', { ids: [f.id, g.id], where: 'session' });
+  const ctx = jobs.context(jid);
+  assert.equal(ctx.feedback.find((x) => x.id === f.id).myInstructions, 'Keep the ack for corrupt payloads.');
+  assert.equal(ctx.feedback.find((x) => x.id === g.id).myInstructions, null);
+  assert.match(jobs.sessionPrompt(jobs.job(jid)), /"myInstructions"/);
+  jobs.cancel(jid);
+  desk.setReply(f.id, { instructions: '  ' });
+  assert.equal(db.feedback(f.id).instructions, null, 'blank clears');
+});
+
+test('a review thread shows its lines at the PR head and where they are in the worktree now', () => {
+  const one = db.itemByPr('o/r', 1); const repo = db.repo('o/r');
+  const t1 = db.feedbackOf(one.id).find((f) => f.gh_id === 'T1');
+  const s = CHANGES.threadSnippets(repo, one)[t1.id];
+  assert.equal(s.from, `the PR head ${HEAD1.slice(0, 10)}`);
+  assert.deepEqual(s.lines.map((l) => [l.no, l.text]).slice(0, 2), [[1, 'one'], [2, 'two']]);
+  assert.deepEqual([s.start, s.end, s.local], [2, 2, { at: 2 }]);
+  const file = path.join(CLAUDE_WT, 'a.txt'); const before = fs.readFileSync(file, 'utf8');
+  try {
+    fs.writeFileSync(file, `zero\n${before}`);
+    assert.deepEqual(CHANGES.threadSnippets(repo, one)[t1.id].local, { at: 3 }, 'moved down by a line added above');
+    fs.writeFileSync(file, before.replace('two', 'TWO'));
+    assert.deepEqual(CHANGES.threadSnippets(repo, one)[t1.id].local, { changed: true });
+  } finally { fs.writeFileSync(file, before); }
+});

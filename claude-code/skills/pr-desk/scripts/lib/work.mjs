@@ -111,6 +111,7 @@ export function feedbackText(id, { ids = null, all = false } = {}) {
     for (const c of f.conversation) out.push('', `**${c.author}** (${String(c.at || '').slice(0, 16).replace('T', ' ')}):`, String(c.body || '').trim());
     if (f.reply) out.push('', `Reply draft (${f.reply_by}${f.resolve ? ', resolve after posting' : ''}):`, f.reply.trim());
     if (f.assessment?.plan) out.push('', `Planned change: ${f.assessment.plan}`);
+    if (f.instructions?.trim()) out.push('', `My instructions for this one: ${f.instructions.trim()}`);
     out.push('');
   }
   return `# Feedback on ${db.label(it)}\n\n${out.join('\n')}`;
@@ -150,7 +151,7 @@ export function preset(id, kind, { ids = [], text = '' } = {}) {
   if (kind === 'address') {
     const list = ids.map((x) => db.feedback(x)).filter((f) => f.item_id === it.id);
     if (!list.length) throw new Error('tick the feedback to address first');
-    const items = list.map((f) => `- ${f.id}: ${f.author} on ${f.kind === 'thread' ? `${f.path}${f.line ? `:${f.line}` : ''}` : f.kind}: "${ex(f.conversation[f.conversation.length - 1]?.body, 160)}"${f.assessment?.plan ? ` (plan: ${ex(f.assessment.plan, 200)})` : ''}`);
+    const items = list.map((f) => `- ${f.id}: ${f.author} on ${f.kind === 'thread' ? `${f.path}${f.line ? `:${f.line}` : ''}` : f.kind}: "${ex(f.conversation[f.conversation.length - 1]?.body, 160)}"${f.assessment?.plan ? ` (plan: ${ex(f.assessment.plan, 200)})` : ''}${f.instructions?.trim() ? `\n  My instructions for this one: ${f.instructions.trim().replace(/\n/g, '\n  ')}` : ''}`);
     const mine = text?.trim() ? `\n\nMy instructions:\n${text.trim()}` : '';
     return `Address this review feedback on ${db.label(it)} (read each whole with \`node ${PDK} feedback i${id} --ids ${list.map((f) => f.id).join(',')}\`):\n${items.join('\n')}\n\nMake the changes in this worktree, one commit per concern, and run the closest tests. Then draft a reply for each with \`node ${PDK} reply <id> --body-file <file>\` (add --resolve when the change settles the point); say what changed and where. Don't push and don't post on GitHub: I review the replies and push from the desk.${mine}`;
   }

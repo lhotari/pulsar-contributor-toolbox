@@ -76,7 +76,7 @@ export const ACTIONS = {
   sync: async (a) => (a.repo ? { [a.repo]: await desk.sync(a.repo) } : desk.syncAll()),
   'sync-item': async (a) => ({ lane: (await desk.syncItem(num(a.id))).lane }),
   // Feedback
-  reply: (a) => desk.setReply(num(a.fid), { reply: a.reply, resolve: a.resolve, by: 'me' }),
+  reply: (a) => desk.setReply(num(a.fid), { reply: a.reply, resolve: a.resolve, instructions: a.instructions, by: 'me' }),
   handled: (a) => desk.markHandled(num(a.fid), a.handled !== false),
   post: async (a) => desk.post(num(a.id), (a.ids || []).map(Number), { ack: a.ack || [], texts: a.texts || null }),
   'lint-check': (a) => ({ lints: desk.postProblems(num(a.id), (a.ids || []).map((x) => db.feedback(Number(x))).filter((f) => f.reply)) }),
@@ -231,6 +231,7 @@ export function serve({ port = null, open = false } = {}) {
         if (ep === 'item') return send(200, itemView(num(q.id)));
         if (ep === 'branch') { const it = db.item(num(q.id)); return send(200, git.status(db.repo(it.repo), it)); }
         if (ep === 'changes') { const it = db.item(num(q.id)); return send(200, { ...changes.localDiff(db.repo(it.repo), it, q.scope || 'local'), comments: changes.comments(it.id) }); }
+        if (ep === 'snippets') { const it = db.item(num(q.id)); return send(200, changes.threadSnippets(db.repo(it.repo), it)); }
         if (ep === 'change-comments') return send(200, changes.comments(num(q.id)));
         if (ep === 'peek') return send(200, tmux.peek(num(q.id), num(q.lines || 80)));
         if (ep === 'preset') return send(200, { text: work.preset(num(q.id), q.kind, { ids: (q.ids || '').split(',').filter(Boolean).map(Number), text: q.text || '' }) });

@@ -277,3 +277,12 @@ main { min-width: 0; }
 .diffHead .twisty { padding: 0 5px; }
 .instrBox { margin: 4px 0 8px; }
 .instrBox textarea { font: 13.5px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.fbInstrBox { margin: 8px 0 4px; }
+.fbInstrBox textarea { font: 13.5px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--info-bg); border-color: transparent; }
+.fbInstrBox textarea:focus { border-color: var(--accent); }
+.fbInstrBox .replyHead { display: flex; gap: 10px; align-items: center; font-size: 12.5px; margin-bottom: 4px; }
+/* The code a review thread is about */
+.codeView { border: 1px solid var(--line); border-radius: 6px; margin-bottom: 10px; overflow: hidden; }
+.codeHead { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 4px 8px; background: var(--soft); border-bottom: 1px solid var(--line); }
+.codeView .snippet { border-bottom: none; max-height: 480px; overflow: auto; }
+.codeView .snippet .hl { background: var(--info-bg); }

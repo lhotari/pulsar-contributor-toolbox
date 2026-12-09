@@ -13,8 +13,8 @@ export const PR_FIELDS = `
   latestOpinionatedReviews(first: 20) { nodes { author { login } state submittedAt } }
   reviews(last: 60) { nodes { id databaseId author { login } state body submittedAt url } }
   comments(last: 80) { nodes { id databaseId author { login } body createdAt url } }
-  reviewThreads(last: 100) { totalCount nodes { id isResolved isOutdated path line originalLine
-    root: comments(first: 1) { nodes { id databaseId author { login } body createdAt url } }
+  reviewThreads(last: 100) { totalCount nodes { id isResolved isOutdated path line originalLine startLine originalStartLine diffSide
+    root: comments(first: 1) { nodes { id databaseId author { login } body createdAt url originalCommit { oid } } }
     comments(last: 60) { totalCount nodes { id databaseId author { login } body createdAt url } } } }`;
 
 let viewer = null;
@@ -111,7 +111,10 @@ export function deriveFeedback(pr, me, { ignore = [] } = {}) {
     const others = conv.some((c) => !mine(c.author) && !isBot(c.author, ignore));
     let needs = 'none';
     if (!t.isResolved && others) needs = mine(last.author) ? 'waiting' : isBot(last.author, ignore) ? 'none' : 'answer';
+    // Where the thread points: its line on the PR head; for an outdated one, its original line in the commit it was made on.
+    const onHead = t.line != null;
     out.push({ kind: 'thread', gh_id: t.id, first_db_id: conv[0].dbId, path: t.path, line: t.line ?? t.originalLine ?? null, url: conv[0].url,
+      start_line: (onHead ? t.startLine : t.originalStartLine) ?? null, side: t.diffSide || null, line_commit: onHead ? null : t.root?.nodes?.[0]?.originalCommit?.oid || null,
       author: conv[0].author, last_author: last.author, last_id: last.id, last_at: last.at, resolved: t.isResolved ? 1 : 0, outdated: t.isOutdated ? 1 : 0,
       review_state: null, conversation: conv, needs });
   }

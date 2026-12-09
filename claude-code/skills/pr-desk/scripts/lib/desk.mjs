@@ -58,7 +58,8 @@ function upsertFeedback(itemId, list) {
     seen.add(f.gh_id);
     const prev = db.get('SELECT id, needs, handled_mark, last_id FROM feedback WHERE item_id = ? AND gh_id = ?', itemId, f.gh_id);
     const needs = f.needs === 'answer' && prev?.handled_mark && prev.handled_mark === f.last_id ? 'none' : f.needs;
-    const cols = { first_db_id: f.first_db_id ?? null, path: f.path ?? null, line: f.line ?? null, url: f.url ?? null, author: f.author, last_author: f.last_author,
+    const cols = { first_db_id: f.first_db_id ?? null, path: f.path ?? null, line: f.line ?? null, start_line: f.start_line ?? null, side: f.side ?? null, line_commit: f.line_commit ?? null,
+      url: f.url ?? null, author: f.author, last_author: f.last_author,
       last_id: f.last_id, last_at: f.last_at, resolved: f.resolved, outdated: f.outdated, review_state: f.review_state ?? null,
       conversation: db.S(f.conversation), needs, gh_needs: f.needs, gone: 0, seq };
     if (prev) db.update('feedback', prev.id, { ...cols, updated_at: db.now() });
@@ -165,9 +166,10 @@ export async function syncItem(id) {
 
 // --- replies -----------------------------------------------------------------------------------------------------
 
-export function setReply(fid, { reply, resolve, by = 'me' } = {}) {
+export function setReply(fid, { reply, resolve, instructions, by = 'me' } = {}) {
   const f = db.feedback(fid);
   const fields = { updated_at: db.now() };
+  if (instructions !== undefined) fields.instructions = String(instructions ?? '').trim() ? String(instructions) : null;
   if (reply !== undefined) {
     const text = String(reply ?? '');
     Object.assign(fields, { reply: text.trim() ? text : null, reply_by: text.trim() ? by : null, reply_base: text.trim() ? replyBase(f) : null, error: null });

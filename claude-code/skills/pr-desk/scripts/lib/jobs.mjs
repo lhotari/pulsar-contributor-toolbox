@@ -64,7 +64,7 @@ export function context(id) {
     job: { id: j.id, type: j.type, dir: j.dir, instructions: j.args.instructions || null },
     item: { id: it.id, repo: it.repo, number: it.number, url: it.url, title: it.title, branch: it.branch, base: it.base_ref, head: it.head_sha, worktree: it.worktree },
     feedback: j.args.ids.map((x) => db.feedback(x)).map((f) => ({ id: f.id, kind: f.kind, path: f.path, line: f.line, url: f.url, author: f.author, outdated: !!f.outdated,
-      reviewState: f.review_state, conversation: f.conversation, myDraft: f.reply_by === 'me' ? f.reply : null })),
+      reviewState: f.review_state, conversation: f.conversation, myDraft: f.reply_by === 'me' ? f.reply : null, myInstructions: f.instructions || null })),
     answersOut: path.join(j.dir, 'answers.json'),
   };
 }
@@ -74,7 +74,8 @@ const RULES = `For each piece of feedback decide:
 - reply: what I would post, in my voice (first person, short, friendly, specific; for CHANGE say what I will change, or what changed once committed — keep it short, I will adjust it after the change). No description of tooling or review process, never disclose a security issue;
 - resolve: true only for DONE when the thread is clearly settled;
 - evidence: what you checked (file:line, commit, test) — private, for me.
-When a piece of feedback has "myDraft", I wrote a reply already: keep its intent, improve it only if it is wrong.`;
+When a piece of feedback has "myDraft", I wrote a reply already: keep its intent, improve it only if it is wrong.
+When a piece has "myInstructions" ("My instructions for this one" in the readable list), follow them for that piece; they override the general rules above where they differ.`;
 const FORMAT = '{"answers": [{"feedbackId", "verdict", "reply", "resolve", "plan", "evidence"}], "summary": "<two lines for me>"}';
 
 /**

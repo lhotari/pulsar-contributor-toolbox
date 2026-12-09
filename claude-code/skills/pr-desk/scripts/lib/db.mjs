@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS feedback (
   gh_id TEXT NOT NULL,                  -- thread node id, review node id, comment node id
   first_db_id INTEGER,                  -- thread: REST id of its first comment (replies go there)
   path TEXT, line INTEGER, url TEXT,
+  start_line INTEGER, side TEXT,         -- thread: first line of a range; LEFT (the base's lines) | RIGHT
+  line_commit TEXT,                     -- thread: the commit its lines refer to when outdated (NULL: the PR head)
   author TEXT,                          -- who started it
   last_author TEXT, last_id TEXT, last_at TEXT,
   resolved INTEGER NOT NULL DEFAULT 0, outdated INTEGER NOT NULL DEFAULT 0,
@@ -74,6 +76,7 @@ CREATE TABLE IF NOT EXISTS feedback (
   reply_base TEXT,                      -- last_id the reply answers
   resolve INTEGER NOT NULL DEFAULT 0,   -- resolve the thread after posting
   assessment TEXT,                      -- JSON {verdict, plan, evidence} from Claude
+  instructions TEXT,                    -- my instructions to Claude for this piece (private; sent with its prompts)
   posted_url TEXT, posted_at TEXT, error TEXT,
   gone INTEGER NOT NULL DEFAULT 0,      -- no longer on GitHub
   seq INTEGER NOT NULL DEFAULT 0,
@@ -126,6 +129,8 @@ export function open() {
   // Columns added after the first release.
   const cols = new Set(handle.prepare('PRAGMA table_info(items)').all().map((c) => c.name));
   if (!cols.has('claude_cwd')) handle.exec('ALTER TABLE items ADD COLUMN claude_cwd TEXT');
+  const fcols = new Set(handle.prepare('PRAGMA table_info(feedback)').all().map((c) => c.name));
+  for (const [c, t] of [['instructions', 'TEXT'], ['start_line', 'INTEGER'], ['side', 'TEXT'], ['line_commit', 'TEXT']]) if (!fcols.has(c)) handle.exec(`ALTER TABLE feedback ADD COLUMN ${c} ${t}`);
   return handle;
 }
 
