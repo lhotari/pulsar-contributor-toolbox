@@ -172,7 +172,8 @@ export function setReply(fid, { reply, resolve, instructions, by = 'me' } = {}) 
   if (instructions !== undefined) fields.instructions = String(instructions ?? '').trim() ? String(instructions) : null;
   if (reply !== undefined) {
     const text = String(reply ?? '');
-    Object.assign(fields, { reply: text.trim() ? text : null, reply_by: text.trim() ? by : null, reply_base: text.trim() ? replyBase(f) : null, error: null });
+    Object.assign(fields, { reply: text.trim() ? text : null, reply_by: text.trim() ? by : null, reply_base: text.trim() ? replyBase(f) : null, error: null,
+      reply_at: !text.trim() ? null : text === f.reply ? f.reply_at : db.now() });
   }
   if (resolve !== undefined) fields.resolve = resolve && f.kind === 'thread' ? 1 : 0;
   db.update('feedback', fid, fields);
@@ -270,7 +271,7 @@ export async function post(itemId, ids, { ack = [], texts = null } = {}) {
   it = await syncItem(itemId).catch(() => db.item(itemId));
   // Posted drafts are history now; clear them so the next round starts empty (unless rewritten meanwhile).
   const sent = new Map(chosen.map((f) => [f.id, f.reply]));
-  for (const r of results) if (r.url && db.feedback(r.id).reply === sent.get(r.id)) db.update('feedback', r.id, { reply: null, reply_by: null, reply_base: null, resolve: 0, assessment: null });
+  for (const r of results) if (r.url && db.feedback(r.id).reply === sent.get(r.id)) db.update('feedback', r.id, { reply: null, reply_by: null, reply_base: null, reply_at: null, resolve: 0, assessment: null });
   return { results, lane: it.lane };
 }
 

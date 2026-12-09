@@ -59,12 +59,28 @@ function items() {
     new Date(Date.now() - 14 * 86400000).toISOString()).map(row);
 }
 
+/**
+ * For each reply draft, how many of the worktree's commits, and of its uncommitted files (by modification time), are
+ * newer than it: they may have outdated what it says.
+ */
+function newerCommits(it, list) {
+  if (!it.worktree || !fs.existsSync(it.worktree) || !list.some((f) => f.reply)) return list;
+  const times = git.git(it.worktree, ['log', '--format=%cI', '-n', '300', 'HEAD']).out.split('\n').filter(Boolean).map(Date.parse);
+  const files = git.git(it.worktree, ['status', '--porcelain', '-z']).out.split('\0').filter(Boolean).map((l) => l.slice(3))
+    .map((p) => { try { return fs.statSync(path.join(it.worktree, p)).mtimeMs; } catch { return Date.now(); } });
+  return list.map((f) => {
+    if (!f.reply) return f;
+    const at = Date.parse(f.reply_at || f.updated_at);
+    return { ...f, newerCommits: times.filter((t) => t > at).length, newerFiles: files.filter((t) => t > at).length };
+  });
+}
+
 function itemView(id) {
   const it = db.item(id); const repo = db.repo(it.repo);
   return {
     item: { ...row(db.get('SELECT * FROM items WHERE id = ?', it.id)), facts: it.facts, head: it.head_sha, headRepo: it.head_repo, prompt: it.prompt,
       worktreeFull: it.worktree, owned: !!it.worktree_owned, checkout: repo.checkout },
-    feedback: db.feedbackOf(it.id),
+    feedback: newerCommits(it, db.feedbackOf(it.id)),
     tmux: tmux.info(it),
     jobs: db.all('SELECT id, type, status, args, result, created_at, finished_at FROM jobs WHERE item_id = ? ORDER BY id DESC LIMIT 10', it.id).map((j) => ({ ...j, args: db.J(j.args, {}), result: db.J(j.result) })),
     events: db.all('SELECT e.*, i.repo, i.number, i.branch FROM events e LEFT JOIN items i ON i.id = e.item_id WHERE e.item_id = ? ORDER BY e.id DESC LIMIT 50', it.id),

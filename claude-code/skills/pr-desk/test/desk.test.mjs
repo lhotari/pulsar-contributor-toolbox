@@ -352,3 +352,21 @@ test('a review thread shows its lines at the PR head and where they are in the w
     assert.deepEqual(CHANGES.threadSnippets(repo, one)[t1.id].local, { changed: true });
   } finally { fs.writeFileSync(file, before); }
 });
+
+test('"update drafts to the changes": the prompt lists the selected drafts with when they were written', () => {
+  const one = db.itemByPr('o/r', 1);
+  const [f, g] = db.feedbackOf(one.id).filter((x) => !x.gone);
+  desk.setReply(f.id, { reply: 'I will rename it.' });
+  const at = db.feedback(f.id).reply_at;
+  assert.ok(at, 'the draft time is kept');
+  desk.setReply(f.id, { resolve: true });
+  assert.equal(db.feedback(f.id).reply_at, at, 'only a text change moves it');
+  desk.setReply(g.id, { reply: '' });
+  const p = work.preset(one.id, 'refresh-replies', { ids: [f.id, g.id], text: 'Mention the test.' });
+  assert.match(p, new RegExp(`- ${f.id}: .* drafted ${at.slice(0, 16).replace('T', ' ')} UTC by me: "I will rename it\\."`));
+  assert.doesNotMatch(p, new RegExp(`- ${g.id}:`), 'a piece without a draft is left out');
+  assert.match(p, /git log --since="/); assert.match(p, /Don't change code, commit, push or post\.\n\nMy instructions:\nMention the test\.$/);
+  assert.throws(() => work.preset(one.id, 'refresh-replies', { ids: [g.id] }), /no reply draft|none of the selected/);
+  desk.setReply(f.id, { reply: '' });
+  assert.equal(db.feedback(f.id).reply_at, null);
+});

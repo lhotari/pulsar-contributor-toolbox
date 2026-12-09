@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS feedback (
   handled_mark TEXT,                    -- last_id when I marked it handled without replying
   reply TEXT, reply_by TEXT,            -- me | claude | session
   reply_base TEXT,                      -- last_id the reply answers
+  reply_at TEXT,                        -- when the reply text was last written (newer commits may outdate it)
   resolve INTEGER NOT NULL DEFAULT 0,   -- resolve the thread after posting
   assessment TEXT,                      -- JSON {verdict, plan, evidence} from Claude
   instructions TEXT,                    -- my instructions to Claude for this piece (private; sent with its prompts)
@@ -130,7 +131,7 @@ export function open() {
   const cols = new Set(handle.prepare('PRAGMA table_info(items)').all().map((c) => c.name));
   if (!cols.has('claude_cwd')) handle.exec('ALTER TABLE items ADD COLUMN claude_cwd TEXT');
   const fcols = new Set(handle.prepare('PRAGMA table_info(feedback)').all().map((c) => c.name));
-  for (const [c, t] of [['instructions', 'TEXT'], ['start_line', 'INTEGER'], ['side', 'TEXT'], ['line_commit', 'TEXT']]) if (!fcols.has(c)) handle.exec(`ALTER TABLE feedback ADD COLUMN ${c} ${t}`);
+  for (const [c, t] of [['instructions', 'TEXT'], ['reply_at', 'TEXT'], ['start_line', 'INTEGER'], ['side', 'TEXT'], ['line_commit', 'TEXT']]) if (!fcols.has(c)) handle.exec(`ALTER TABLE feedback ADD COLUMN ${c} ${t}`);
   return handle;
 }
 
