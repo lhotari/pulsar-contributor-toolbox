@@ -1,0 +1,87 @@
+---
+name: pr-desk
+description: Desk for my own pull requests, with a local web UI and a SQLite state. Tracks my open PRs across followed repositories (lanes - needs my answer, CI failing / conflicts, waiting for review, approved, drafts, local work), shows the review feedback where a reviewer has the last word, drafts replies (by me, by a headless Claude job, or by the PR's Claude session) for me to edit and post, and attaches a worktree to every PR (finding the Claude Code worktree I already work in) with an interactive Claude session in tmux and a shell pane beside it. Also starts new work from a prompt (topic branch from the latest base in its own worktree) and registers local work-in-progress worktrees. Use when asked about my PRs ("what do I need to answer", "my open PRs", "reply to the review on 27869"), to open a Claude session or shell for a PR, to start new work or register a worktree, or when acting as its worker (prompts that start "You are a headless worker for the pr-desk skill").
+argument-hint: "[ui] | sync | list | <PR number> | new --branch B --prompt \"…\" | register <path> | worker"
+allowed-tools: Bash, Read, Write, Edit, Glob, Grep
+---
+
+# PR desk
+
+```bash
+PDK=~/.claude/skills/pr-desk/scripts/pdk.mjs
+[ -f "$PDK" ] || PDK=~/workspace-pulsar/pulsar-contributor-toolbox/claude-code/skills/pr-desk/scripts/pdk.mjs
+node "$PDK" doctor
+```
+
+| | owns |
+|---|---|
+| **`pdk` engine** (SQLite in `~/.claude/pr-desk`, `PDK_HOME` overrides) | GitHub reads, lanes, feedback and who has the last word, worktrees, tmux windows, posting replies and pushing (only on a UI click) |
+| **Claude** — headless jobs and interactive sessions in tmux | drafting answers and plans, code changes in the PR's worktree, reply drafts (`pdk reply`) |
+| **The human**, in the web UI and tmux | every word that posts, every push, what to work on |
+
+No API key: sessions and jobs run on the user's Claude Code login. Node 24, no dependencies; GitHub through `gh`.
+
+## Routing
+
+| The user says | Do |
+|---|---|
+| `/pr-desk`, "my PRs", "open the desk" | `node "$PDK" ui --open` (starts the server if needed; default port 8768); report the lanes in two lines (`node "$PDK" list`) and give the link |
+| first use / "follow apache/pulsar" | `node "$PDK" repo add <owner/name> --checkout <clone>` (or `repo here` inside the clone), then `sync` |
+| "what do I need to answer" | `node "$PDK" sync` then `node "$PDK" list --lane answer`; for one PR `node "$PDK" feedback <N>` |
+| "open Claude / a shell for 27869" | `node "$PDK" open <N>` / `node "$PDK" shell <N>` |
+| "start working on X" | `node "$PDK" new --repo R --branch <prefix-topic> --title "…" --prompt "…"` (or the UI's **New work…**) |
+| "register this worktree" | `node "$PDK" register <path> [--open continue]` |
+
+Then stop: posting and pushing are the human's clicks in the UI. No CLI command posts to GitHub or pushes.
+
+## Lanes
+
+Derived on every sync (every 10 minutes while the server runs, and on demand), never set by hand:
+
+- **Needs my answer** — a reviewer has the last word: an unresolved thread whose last comment is someone else's; a review body asking for changes or commenting (only each reviewer's latest one); a conversation comment no later comment of mine answers (my comment answers everyone before it when it mentions nobody, else the people it @mentions). Bots and the repo's `ignoreAuthors` do not count. "No reply needed" marks one handled until that person writes again.
+- **CI failing / conflicts**, **Waiting for review** (nothing waits on me), **Approved**, **Draft PRs**.
+- **Local work** — a worktree with no PR yet; it moves to its lane when a PR of mine for its branch appears.
+- **Parked** — snoozed (3d, 14d, until new activity: a new head or someone else's word) or parked. **Merged / closed** — the last two weeks.
+
+## Worktrees
+
+Every PR gets a worktree in the repository's checkout. When a PR is first tracked (and whenever it has none) the desk looks for one I already work in, best match first: a worktree that has the PR branch checked out; one whose branch tracks or pushes to the PR branch; one detached or on another branch exactly at the PR head (not one merely ahead of it: a stacked PR's branch is too). Claude Code's worktrees (`.claude/worktrees/`) win ties. Otherwise "Create worktree" (or opening Claude) adds `<checkout>/.claude/worktrees/<branch>` on the local branch (created from the PR head and tracking the remote the head lives in; a lagging local branch is fast-forwarded). The desk removes only worktrees it created, never forced.
+
+The Branch & CI tab shows the worktree against the PR head (to push / behind the PR), uncommitted changes, commits on top of the base and how far behind the base it is, failing checks with links. **Push** is a fast-forward to the PR branch (also from a worktree that has it under another name, unless that branch tracks a different one), to the remote the PR's head repository is, checked against the remote's push URL in the worktree itself; local work pushes to my fork, never upstream by default; **Force push (lease)** leases on the PR head the desk knows; **Fast-forward to the PR head** when it was pushed from elsewhere. Base branches are never pushed.
+
+## Claude sessions in tmux
+
+One window per item in the tmux session from Settings (default: the attached one), running `claude` in the worktree with `references/session-system-prompt.md` appended and `PDK_ITEM`, `PDK`, `PDK_HOME` in its environment.
+
+- **Start / Show / Resume Claude** — switches to the open window; else resumes the item's conversation; else starts a new one oriented by a short prompt (the brief, where the work stands). "more…" offers a new conversation instead.
+- **Attaching a worktree I worked in with Claude resumes that conversation** (on sync, Create worktree, Register): the latest conversation started in the worktree; for a subagent's worktree (`.claude/worktrees/agent-<id>`, which has none of its own) the conversation that spawned the agent, found through its `subagents/agent-<id>.meta.json`, resumed in its own directory with the worktree added (`--add-dir`). Its first prompt tells it the desk now tracks the PR and where the worktree is. A conversation another `claude` process has open is not resumed twice.
+- Prompts are typed in once Claude shows its input box; when it does not (a trust or login question) the Session tab shows "Send the waiting prompt now". Send refuses while a question or permission prompt is open (Enter would answer it).
+- **Shell** — splits the window with a shell in the worktree on the right (made once, tagged, then selected). Send, Peek and prompts always target Claude's pane.
+- **Send…** — free text or a preset: *address the ticked feedback in code, then draft replies*, *fix the failing CI*, *merge the latest base*, *push and create the PR* (pulsar-create-pr for apache/pulsar), *where does this stand*. A closed window is started first.
+- **Peek** — the Session tab shows Claude's pane live.
+
+## Answering review feedback
+
+The Feedback tab lists each piece with its whole conversation, Claude's assessment when there is one, and a reply box saved as you type.
+
+1. Draft replies: type them; or **Draft answers with Claude**: for each selected piece (default: all needing an answer) Claude decides CHANGE / DONE / EXPLAIN / DISAGREE / QUESTION and drafts the reply, a plan for code changes and private evidence. By default this runs **in the PR's Claude session** — the conversation that made the changes, resumed or started when no window is open — which pipes its answers JSON into `pdk job import <job> --file -`, so the replies come from the same context as the code. Settings can switch it to a separate headless job instead (model `opus` by default, denied writes to the worktree, its state checked afterwards). Or **Address in session…** sends the ticked feedback to the session to change the code, commit, and draft replies with `pdk reply`. My own drafts are never overwritten (Claude's text appears beside it as a suggestion, also from `pdk reply`).
+2. Edit; tick "resolve after posting" for threads.
+3. **Post N replies…** reloads the drafts and shows exactly what posts as me; a draft changed after that preview is refused. Thread replies go into the thread; conversation and review replies become one PR comment quoting the point and @mentioning its author. Refused until acknowledged (all at once, ticks kept): unpushed commits in the worktree (a reply would point at nothing) and the outgoing-text lints (pipeline mechanics, security disclosure). Held back: a reply whose thread got a new comment, or whose author wrote again, since it was drafted.
+
+## New work and registering
+
+- **New work…** — repository, title (the branch name is derived with Settings' prefix, e.g. `lh-`), base (default master), prompt. Fetches the base from the upstream remote, creates the branch in `<checkout>/.claude/worktrees/<branch>` with my fork as its push remote, puts it in Local work, and starts Claude with the brief and the prompt.
+- **Register worktree…** — lists the followed clones' worktrees on topic branches that are not on the desk (newest first, with uncommitted counts and their last Claude conversation; backport `bpt/` branches left out; filterable), or takes a path. A branch with an open PR of mine links to it (an old closed PR that reused the branch name does not); else local work. Optionally starts Claude: resuming its earlier conversation, or a new one.
+
+## Session and worker commands
+
+Sessions (and the user) use: `node "$PDK" brief <item>`, `feedback <item> [--ids 3,5] [--all]`, `reply <feedback-id> --body-file f [--resolve]`, `show <item>`. `<item>` is `i<id>`, a PR number, or a worktree path; inside a session `$PDK_ITEM` is the default.
+
+A headless worker (prompt starts "You are a headless worker for the pr-desk skill"): `node "$PDK" job show <job>` (the PR, the worktree, whether it is at the PR head, each piece of feedback with its conversation), read the code at the PR head, write the job's `answers.json` as `{"answers": [{"feedbackId", "verdict", "reply", "resolve", "plan", "evidence"}], "summary"}`, `job import <job> --file …`, then `job done <job> --summary "…"` or `job fail <job> --reason "…"`. Replies are public: first person, short, specific; no tooling or review-pipeline talk; never disclose a security issue.
+
+## Status and recovery
+
+- `node "$PDK" doctor`, `list [--lane L]`, `show <item>`, `jobs`, `job log <id>`; the UI's Jobs and Activity pages.
+- A job running when the server stopped is marked failed on the next start; queue it again.
+- State: `~/.claude/pr-desk/desk.sqlite`; per-item briefs, prompts and job dirs under `items/`, job logs under `logs/`. Server address: `servers.yaml` key `pdk` (see `scripts/lib/listen.mjs`).
+- Tests: `node --test test/desk.test.mjs` (fake `gh`, temporary git repositories).

@@ -82,6 +82,20 @@ node ~/.claude/skills/pr-review-desk/scripts/prd.mjs triage && node ~/.claude/sk
 In Claude Code: `/pr-review-desk` (triage the repo you are in), `/pr-review-desk 27123` (review one PR),
 `/pr-review-desk import-prt`.
 
+### Working on my own pull requests
+
+* [`pr-desk`](skills/pr-desk/) — my open PRs across followed repositories, with a local web UI (port 8768) and a
+  SQLite state in `~/.claude/pr-desk`. Lanes say what needs me (a reviewer has the last word, CI failing, conflicts).
+  Reply drafts are typed, or drafted by the PR's own Claude session (the one that made the changes), and posted only
+  from the UI. Every PR gets a worktree (an existing Claude Code worktree for its branch is found and its earlier
+  conversation resumed) with a Claude session in tmux, a shell pane beside it, Send/Peek, and Push. New work starts
+  from a prompt in a fresh worktree; local work-in-progress worktrees can be registered.
+
+```shell
+node ~/.claude/skills/pr-desk/scripts/pdk.mjs repo add apache/pulsar --checkout ~/workspace-pulsar/pulsar
+node ~/.claude/skills/pr-desk/scripts/pdk.mjs ui --open
+```
+
 ## MCP servers
 
 ### Project architecture and high-level design

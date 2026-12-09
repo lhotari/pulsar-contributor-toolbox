@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PR desk</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/">PR desk</a>
+  <button id="syncBtn" class="ghost" title="Fetch my PRs and their feedback from GitHub now">Sync</button>
+  <button id="newBtn" title="Start new work: a topic branch from the latest base in its own worktree, with Claude on an initial prompt">New work…</button>
+  <button id="registerBtn" class="ghost" title="Put a worktree you already work in on the desk">Register worktree…</button>
+  <span class="grow"></span>
+  <span id="jobsChip" class="chip"></span>
+  <nav class="topnav">
+    <a href="#/" data-nav="board">Board</a>
+    <a href="#/jobs" data-nav="jobs">Jobs</a>
+    <a href="#/activity" data-nav="activity">Activity</a>
+    <a href="#/settings" data-nav="settings">Settings</a>
+  </nav>
+  <span id="conn" class="muted small"></span>
+</header>
+
+<main id="main"></main>
+
+<dialog id="newDialog" class="wide">
+  <form method="dialog" id="newForm">
+    <h2>New work</h2>
+    <p class="small muted">Creates a topic branch from the freshly fetched base in a new worktree (<code>&lt;checkout&gt;/.claude/worktrees/&lt;branch&gt;</code>), puts it on the board as local work, and starts Claude in a tmux window with your prompt. The desk links the PR once it exists.</p>
+    <div class="grid2">
+      <label class="block">Repository <select name="repo" required></select></label>
+      <label class="block">Base branch <input name="base" placeholder="master"></label>
+    </div>
+    <label class="block">Title (for the board; a PR title later) <input name="title" placeholder="[fix][broker] …"></label>
+    <label class="block">Branch <input name="branch" required placeholder="lh-fix-…" pattern="[^\s~^:?*\[\\]+"></label>
+    <label class="block">Initial prompt for Claude <textarea name="prompt" rows="9" placeholder="What to do. Claude also gets a brief with the repository, worktree, branch and the desk's rules."></textarea></label>
+    <label class="toggle"><input type="checkbox" name="open" checked> Start Claude in tmux now</label>
+    <menu>
+      <button value="cancel" class="ghost" formnovalidate>Cancel</button>
+      <button value="ok" class="primary">Create worktree and start</button>
+    </menu>
+  </form>
+</dialog>
+
+<dialog id="registerDialog" class="wide">
+  <h2>Register a worktree</h2>
+  <p class="small muted">Work you started outside the desk. A worktree on a branch that has a PR of yours is linked to that PR; otherwise it becomes local work. Worktrees that already have a PR's branch checked out are attached on sync without registering.</p>
+  <div class="toolbar">
+    <input id="regPath" class="grow" placeholder="/path/to/worktree">
+    <label class="small">Claude <select id="regOpen"><option value="">don't start</option><option value="resume">resume its earlier conversation (else a new one)</option><option value="new">new conversation</option></select></label>
+    <button id="regGo" class="primary">Register</button>
+  </div>
+  <div class="toolbar"><h3 class="grow">Worktrees of your followed clones that are not on the desk</h3><input id="regFilter" type="search" placeholder="Filter"></div>
+  <ul id="regList" class="dlist"><li class="muted">Loading…</li></ul>
+  <menu><button id="regClose" class="ghost">Close</button></menu>
+</dialog>
+
+<dialog id="postDialog" class="wide">
+  <h2 id="postTitle">Post replies</h2>
+  <div id="postBody"></div>
+  <div id="postLints"></div>
+  <menu>
+    <button id="postCancel" class="ghost">Cancel</button>
+    <button id="postGo" class="primary">Post to GitHub</button>
+  </menu>
+</dialog>
+
+<dialog id="sendDialog" class="wide">
+  <h2>Send to the Claude session</h2>
+  <div class="toolbar small">
+    <label>Preset <select id="sendPreset">
+      <option value="">— write your own —</option>
+      <option value="address">Address the ticked feedback in code, then draft replies</option>
+      <option value="ci">Investigate and fix the failing CI</option>
+      <option value="merge">Merge the latest base and resolve conflicts</option>
+      <option value="create-pr">Push and create the PR</option>
+      <option value="orient">Where does this work stand?</option>
+    </select></label>
+    <span id="sendNote" class="muted"></span>
+  </div>
+  <textarea id="sendText" rows="12" placeholder="Typed into Claude's pane and submitted (Claude is started in the worktree first when its window is closed)."></textarea>
+  <menu>
+    <button id="sendCancel" class="ghost">Cancel</button>
+    <button id="sendGo" class="primary">Send</button>
+  </menu>
+</dialog>
+
+<dialog id="logDialog" class="wide">
+  <div class="logHead"><h2 id="logTitle"></h2><span class="grow"></span><button id="logClose" class="ghost">Close</button></div>
+  <pre id="logBody" class="log"></pre>
+</dialog>
+
+<div id="toast" class="toast" hidden></div>
+<script src="app.js" type="module"></script>
+</body>
+</html>

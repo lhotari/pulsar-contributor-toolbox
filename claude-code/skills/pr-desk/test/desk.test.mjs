@@ -1,0 +1,282 @@
+// End to end against a fake `gh` and real temporary git repositories: sync my PRs, find the worktrees I already have
+// for them, derive who has the last word, draft and post replies (with the staleness and unpushed-commit checks),
+// start new work, register a worktree, push.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pdk-test-')));
+const BIN = path.join(TMP, 'bin'); fs.mkdirSync(BIN);
+fs.writeFileSync(path.join(BIN, 'gh'), `#!/bin/sh\nexec "${process.execPath}" "${path.join(HERE, 'fake-gh.mjs')}" "$@"\n`, { mode: 0o755 });
+process.env.PATH = `${BIN}:${process.env.PATH}`;
+process.env.PDK_HOME = path.join(TMP, 'home');
+process.env.FAKE_GH_STATE = path.join(TMP, 'gh.json');
+process.env.GIT_CONFIG_GLOBAL = path.join(TMP, 'gitconfig');
+fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, '[user]\n\tname = T\n\temail = t@example.com\n[init]\n\tdefaultBranch = master\n');
+
+const sh = (cwd, ...a) => { const r = spawnSync('git', ['-C', cwd, ...a], { encoding: 'utf8' }); if (r.status) throw new Error(r.stderr); return r.stdout.trim(); };
+// upstream (o/r), my fork (me/r), and my clone with both as remotes.
+const UP = path.join(TMP, 'up.git'); const FORK = path.join(TMP, 'fork.git'); const CO = path.join(TMP, 'clone');
+spawnSync('git', ['init', '--bare', '-q', UP]); spawnSync('git', ['init', '--bare', '-q', FORK]);
+spawnSync('git', ['clone', '-q', UP, CO]);
+fs.writeFileSync(path.join(CO, 'a.txt'), 'one\n'); sh(CO, 'add', '.'); sh(CO, 'commit', '-qm', 'base'); sh(CO, 'push', '-q', 'origin', 'master');
+sh(CO, 'remote', 'set-url', 'origin', 'https://github.com/o/r.git'); sh(CO, 'config', 'remote.origin.pushurl', UP); sh(CO, 'config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*');
+// git fetches from the URL: point https URLs at the local bare repos.
+fs.appendFileSync(process.env.GIT_CONFIG_GLOBAL, `[url "${UP}"]\n\tinsteadOf = https://github.com/o/r.git\n[url "${FORK}"]\n\tinsteadOf = https://github.com/me/r.git\n`);
+sh(CO, 'remote', 'add', 'forked', 'https://github.com/me/r.git');
+// PR 1: branch feat-one, already in a Claude Code worktree under another branch name that pushes to it.
+sh(CO, 'checkout', '-qb', 'feat-one'); fs.writeFileSync(path.join(CO, 'a.txt'), 'one\ntwo\n'); sh(CO, 'commit', '-qam', 'feat one');
+sh(CO, 'push', '-q', 'forked', 'feat-one'); const HEAD1 = sh(CO, 'rev-parse', 'HEAD'); sh(CO, 'checkout', '-q', 'master');
+sh(CO, 'branch', '-q', 'claude-local', 'feat-one'); sh(CO, 'branch', '-q', '--set-upstream-to=forked/feat-one', 'claude-local');
+const CLAUDE_WT = path.join(CO, '.claude', 'worktrees', 'agent-x');
+sh(CO, 'worktree', 'add', '-q', CLAUDE_WT, 'claude-local');
+// PR 2: branch feat-two, no worktree.
+sh(CO, 'checkout', '-qb', 'feat-two'); fs.writeFileSync(path.join(CO, 'b.txt'), 'b\n'); sh(CO, 'add', '.'); sh(CO, 'commit', '-qm', 'feat two');
+sh(CO, 'push', '-q', 'forked', 'feat-two'); const HEAD2 = sh(CO, 'rev-parse', 'HEAD'); sh(CO, 'checkout', '-q', 'master'); sh(CO, 'branch', '-qD', 'feat-two');
+
+const at = (h) => new Date(Date.now() - h * 3600_000).toISOString();
+const c = (id, author, body, hoursAgo) => ({ id: `N${id}`, databaseId: id, author: { login: author }, body, createdAt: at(hoursAgo), url: `u${id}` });
+const pr = (number, branch, head, extra = {}) => ({ id: `PR${number}`, number, title: `PR ${number}`, url: `https://github.com/o/r/pull/${number}`, state: 'OPEN', isDraft: false, merged: false,
+  updatedAt: at(1), createdAt: at(50), additions: 1, deletions: 0, changedFiles: 1, headRefName: branch, headRefOid: head, baseRefName: 'master', mergeable: 'MERGEABLE',
+  reviewDecision: null, headRepository: { nameWithOwner: 'me/r' }, repository: { nameWithOwner: 'o/r' }, author: { login: 'me' }, labels: { nodes: [] },
+  commits: { nodes: [{ commit: { oid: head, committedDate: at(5), statusCheckRollup: { state: 'SUCCESS', contexts: { nodes: [] } } } }] },
+  reviewRequests: { nodes: [] }, latestOpinionatedReviews: { nodes: [] }, reviews: { nodes: [] }, comments: { nodes: [] }, reviewThreads: { nodes: [] }, ...extra });
+fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify({ prs: {
+  1: pr(1, 'feat-one', HEAD1, {
+    reviewThreads: { nodes: [
+      { id: 'T1', isResolved: false, isOutdated: false, path: 'a.txt', line: 2, comments: { nodes: [c(101, 'rev', 'Why two?', 10)] } },
+      { id: 'T2', isResolved: false, isOutdated: false, path: 'a.txt', line: 1, comments: { nodes: [c(201, 'rev', 'nit', 10), c(202, 'me', 'done', 9)] } },
+      { id: 'T3', isResolved: true, isOutdated: false, path: 'a.txt', line: 1, comments: { nodes: [c(301, 'rev', 'old', 20)] } },
+      { id: 'T4', isResolved: false, isOutdated: false, path: 'a.txt', line: 1, comments: { nodes: [c(401, 'me', 'note to self', 20)] } },
+    ] },
+    reviews: { nodes: [
+      { id: 'R1', databaseId: 1, author: { login: 'rev' }, state: 'CHANGES_REQUESTED', body: 'first concern', submittedAt: at(30), url: 'r1' },
+      { id: 'R2', databaseId: 2, author: { login: 'rev' }, state: 'CHANGES_REQUESTED', body: 'remaining concern', submittedAt: at(10), url: 'r2' },
+      { id: 'R3', databaseId: 3, author: { login: 'other' }, state: 'APPROVED', body: 'LGTM', submittedAt: at(8), url: 'r3' },
+    ] },
+    comments: { nodes: [c(501, 'github-actions[bot]', 'CI report', 3), c(502, 'other', 'When will this land?', 2)] },
+  }),
+  2: pr(2, 'feat-two', HEAD2, { mergeable: 'CONFLICTING' }),
+} }));
+const gh = () => JSON.parse(fs.readFileSync(process.env.FAKE_GH_STATE, 'utf8'));
+
+const db = await import('../scripts/lib/db.mjs');
+const desk = await import('../scripts/lib/desk.mjs');
+const git = await import('../scripts/lib/git.mjs');
+const work = await import('../scripts/lib/work.mjs');
+const G = await import('../scripts/lib/github.mjs');
+const tmux = await import('../scripts/lib/tmux.mjs');
+const { addRepo } = await import('../scripts/lib/repos.mjs');
+
+test('add the repo: upstream and fork remotes come from the clone', async () => {
+  const r = await addRepo('o/r', { checkout: CO });
+  assert.equal(r.upstream_remote, 'origin');
+  assert.equal(r.push_remote, 'forked');
+});
+
+test('sync: lanes, feedback with the last word, and the Claude worktree found for a new PR', async () => {
+  await desk.sync('o/r');
+  const one = db.itemByPr('o/r', 1); const two = db.itemByPr('o/r', 2);
+  assert.equal(one.worktree, CLAUDE_WT, 'the worktree whose branch tracks the PR branch is attached');
+  assert.equal(one.lane, 'answer');
+  assert.equal(two.lane, 'fix', 'conflicts');
+  assert.equal(two.worktree, null);
+  const by = Object.fromEntries(db.feedbackOf(one.id).map((f) => [f.gh_id, f.needs]));
+  assert.deepEqual(by, { T1: 'answer', T2: 'waiting', T3: 'none', T4: 'none', R1: 'none', R2: 'answer', R3: 'none', N502: 'answer' },
+    'superseded review, approval, bot comment and my own note need no answer');
+});
+
+test('findPrWorktree prefers the branch, then tracking, then a worktree at the PR head', () => {
+  assert.equal(git.findPrWorktree(CO, { branch: 'feat-one', head_sha: HEAD1 }).why.includes('tracks'), true);
+  const detached = path.join(TMP, 'det'); sh(CO, 'worktree', 'add', '-q', '--detach', detached, HEAD2);
+  const w = git.findPrWorktree(CO, { branch: 'feat-two', head_sha: HEAD2 });
+  assert.equal(w.path, detached); assert.match(w.why, /PR head/);
+  sh(CO, 'worktree', 'remove', detached);
+});
+
+test('reply drafts: autosaved text, "no reply needed", and posting with the checks', async () => {
+  const one = db.itemByPr('o/r', 1);
+  const fb = Object.fromEntries(db.feedbackOf(one.id).map((f) => [f.gh_id, f]));
+  desk.setReply(fb.T1.id, { reply: 'Because of X.', resolve: true });
+  desk.setReply(fb.N502.id, { reply: 'Next week.' });
+  desk.markHandled(fb.R2.id);
+  assert.equal(db.feedback(fb.R2.id).needs, 'none');
+  // An unpushed commit in the worktree must be acknowledged first.
+  fs.writeFileSync(path.join(CLAUDE_WT, 'a.txt'), 'one\ntwo\nthree\n'); sh(CLAUDE_WT, 'commit', '-qam', 'local');
+  await assert.rejects(desk.post(one.id, [fb.T1.id, fb.N502.id]), (e) => e.code === 'ACK' && e.lint[0].label === 'unpushed');
+  // A reply drafted before the reviewer wrote again is held back.
+  const s = gh(); s.prs[1].comments.nodes.push(c(503, 'other', 'Also: ping', 1)); fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(s));
+  const r = await desk.post(one.id, [fb.T1.id, fb.N502.id], { ack: ['unpushed'] });
+  assert.ok(r.results.find((x) => x.id === fb.T1.id).url);
+  assert.match(r.results.find((x) => x.id === fb.N502.id)?.error || '', /wrote again|no longer/);
+  const w = gh().writes;
+  assert.deepEqual(w.map((x) => Object.keys(x)[0]), ['reply', 'resolve']);
+  assert.equal(w[0].reply, 101, 'replies go to the thread\'s first comment');
+  const t1 = db.feedback(fb.T1.id);
+  assert.equal(t1.resolved, 1); assert.equal(t1.needs, 'none', 'resolved after the reply'); assert.equal(t1.reply, null, 'a posted draft is cleared');
+});
+
+test('a conversation reply quotes what it answers', async () => {
+  const one = db.itemByPr('o/r', 1);
+  const f = db.feedbackOf(one.id).find((x) => x.gh_id === 'N503');
+  desk.setReply(f.id, { reply: 'Pong.' });
+  await desk.post(one.id, [f.id], { ack: ['unpushed'] });
+  const last = gh().writes.at(-1);
+  assert.match(last.body, /^@other\s*\n> Also: ping\n\nPong\.$/);
+});
+
+test('push: to the PR branch from a differently named branch; never a base branch', () => {
+  const one = db.itemByPr('o/r', 1);
+  const r = git.push(db.repo('o/r'), one);
+  assert.equal(r.branch, 'feat-one'); assert.equal(r.remote, 'forked');
+  assert.equal(sh(FORK, 'rev-parse', 'refs/heads/feat-one'), sh(CLAUDE_WT, 'rev-parse', 'HEAD'));
+  assert.throws(() => git.push(db.repo('o/r'), { ...one, branch: 'master' }), /base branch/);
+});
+
+test('the PR worktree is created from the PR head when there is none', async () => {
+  const two = db.itemByPr('o/r', 2);
+  const w = git.ensurePrWorktree(db.repo('o/r'), two);
+  assert.equal(w.created, true);
+  assert.equal(sh(w.path, 'branch', '--show-current'), 'feat-two');
+  assert.equal(sh(w.path, 'rev-parse', 'HEAD'), HEAD2);
+  assert.equal(sh(w.path, 'rev-parse', '--abbrev-ref', '@{u}'), 'forked/feat-two');
+});
+
+test('new work: a topic branch from the latest base, pushing to my fork; links to its PR later', async () => {
+  const r = await work.newWork({ repo: 'o/r', branch: 'feat-three', title: 'Third', prompt: 'Do it' });
+  const it = db.item(r.id);
+  assert.equal(it.state, 'LOCAL'); assert.equal(it.lane, 'local');
+  assert.equal(sh(it.worktree, 'config', 'branch.feat-three.pushRemote'), 'forked');
+  assert.match(work.preset(r.id, 'new'), /Do it/);
+  await assert.rejects(work.newWork({ repo: 'o/r', branch: 'master' }), /base branch|already/);
+  fs.writeFileSync(path.join(it.worktree, 'c.txt'), 'c\n'); sh(it.worktree, 'add', '.'); sh(it.worktree, 'commit', '-qm', 'three');
+  const p = git.push(db.repo('o/r'), it); assert.equal(p.remote, 'forked');
+  const s = gh(); s.prs[3] = pr(3, 'feat-three', sh(it.worktree, 'rev-parse', 'HEAD')); fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(s));
+  await desk.sync('o/r');
+  const now = db.item(r.id);
+  assert.equal(now.number, 3); assert.equal(now.state, 'OPEN');
+});
+
+test('register: an existing worktree without a PR becomes local work', async () => {
+  const wt = path.join(TMP, 'wip'); sh(CO, 'worktree', 'add', '-q', '-b', 'wip-x', wt, 'master');
+  assert.ok(work.discover().some((d) => d.path === wt));
+  const r = await work.register({ path: wt });
+  assert.equal(db.item(r.id).state, 'LOCAL');
+  assert.ok(!work.discover().some((d) => d.path === wt));
+});
+
+test('merged PRs move to done', async () => {
+  const s = gh(); s.prs[2].state = 'MERGED'; s.prs[2].merged = true; fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(s));
+  await desk.sync('o/r');
+  assert.equal(db.itemByPr('o/r', 2).lane, 'done');
+});
+
+test('Claude is ready when its input box shows, also with the session name in the border', () => {
+  assert.ok(tmux.claudeReady('──────── #1 feat ─\n❯ \n────────────\n'));
+  assert.ok(!tmux.claudeReady('────────────\n ❯ No, start without it\n Enter to confirm'));
+});
+
+test('deriveFeedback ignores bots and configured authors', () => {
+  const p = { reviewThreads: { nodes: [] }, reviews: { nodes: [] }, comments: { nodes: [c(1, 'codecov', 'x', 1), c(2, 'noisy', 'y', 1), c(3, 'human', 'z', 1)] } };
+  assert.deepEqual(G.deriveFeedback(p, 'me', { ignore: ['noisy'] }).map((f) => f.author), ['human']);
+});
+
+// --- regressions from the reviews ---
+
+test('a second reply to the same thread posts; a draft changed after the preview does not', async () => {
+  const one = db.itemByPr('o/r', 1);
+  const s = gh(); const t = s.prs[1].reviewThreads.nodes.find((x) => x.id === 'T2');
+  t.comments.nodes.push(c(203, 'rev', 'one more thing', 0.5)); fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(s));
+  await desk.syncItem(one.id);
+  const f = db.feedbackOf(one.id).find((x) => x.gh_id === 'T2');
+  assert.equal(f.needs, 'answer');
+  desk.setReply(f.id, { reply: 'First.' });
+  await desk.post(one.id, [f.id], { ack: ['unpushed'] });
+  const again = gh(); again.prs[1].reviewThreads.nodes.find((x) => x.id === 'T2').comments.nodes.push(c(204, 'rev', 'and?', 0.1));
+  fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(again));
+  await desk.syncItem(one.id);
+  desk.setReply(f.id, { reply: 'Second.' });
+  await assert.rejects(desk.post(one.id, [f.id], { ack: ['unpushed'], texts: { [f.id]: { reply: 'Something else.' } } }), /changed after the preview/);
+  const r = await desk.post(one.id, [f.id], { ack: ['unpushed'], texts: { [f.id]: { reply: 'Second.', resolve: false } } });
+  assert.ok(r.results[0].url, 'the second reply posts');
+  assert.equal(gh().writes.at(-1).body, 'Second.');
+});
+
+test('a review body is settled by a later approval from the same reviewer', () => {
+  const p = { reviewThreads: { nodes: [] }, comments: { nodes: [] }, reviews: { nodes: [
+    { id: 'A', author: { login: 'rev' }, state: 'CHANGES_REQUESTED', body: 'fix X', submittedAt: at(5) },
+    { id: 'B', author: { login: 'rev' }, state: 'APPROVED', body: '', submittedAt: at(1) }] } };
+  assert.equal(G.deriveFeedback(p, 'me').find((f) => f.gh_id === 'A').needs, 'none');
+});
+
+test('long threads: the root comment is kept for replies, the latest decides the last word', () => {
+  const p = { reviews: { nodes: [] }, comments: { nodes: [] }, reviewThreads: { nodes: [{ id: 'TL', isResolved: false, path: 'a', root: { nodes: [c(1, 'rev', 'root', 9)] },
+    comments: { nodes: [c(60, 'me', 'answer', 3), c(61, 'rev', 'follow-up', 1)] } }] } };
+  const f = G.deriveFeedback(p, 'me')[0];
+  assert.equal(f.first_db_id, 1); assert.equal(f.last_id, 'N61'); assert.equal(f.needs, 'answer');
+});
+
+test('a stacked branch is not attached to its parent PR, and pushing from another branch that tracks elsewhere is refused', () => {
+  const base = path.join(TMP, 'stack');
+  sh(CO, 'worktree', 'add', '-q', '-b', 'child', base, HEAD2);
+  fs.writeFileSync(path.join(base, 'd.txt'), 'd\n'); sh(base, 'add', '.'); sh(base, 'commit', '-qm', 'child');
+  sh(base, 'push', '-q', 'forked', 'child'); sh(base, 'branch', '-q', '--set-upstream-to=forked/child');
+  assert.notEqual(git.findPrWorktree(CO, { branch: 'nope', head_sha: HEAD2 })?.path, base, 'a worktree merely ahead of the PR head is not attached');
+  assert.throws(() => git.push(db.repo('o/r'), { id: 0, number: 9, branch: 'feat-two', head_repo: 'me/r', base_ref: 'master', head_sha: HEAD2, worktree: base }), /tracks forked\/child/);
+  sh(CO, 'worktree', 'remove', '--force', base);
+});
+
+test('an old merged PR on a reused branch name is not linked to new local work', async () => {
+  const s = gh(); s.prs[8] = pr(8, 'reused', HEAD1, { state: 'MERGED', merged: true, createdAt: at(1000) }); fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(s));
+  assert.equal(await G.prForBranch('o/r', 'reused', 'me', new Date().toISOString()), null);
+  assert.equal((await G.prForBranch('o/r', 'reused', 'me', at(2000)))?.number, 8);
+});
+
+test('answers drafted in the PR session: the prompt pipes JSON into job import; my own drafts stay', async () => {
+  const jobs = await import('../scripts/lib/jobs.mjs');
+  const one = db.itemByPr('o/r', 1);
+  const fb = db.feedbackOf(one.id).filter((f) => !f.gone).slice(0, 2);
+  desk.setReply(fb[0].id, { reply: 'Mine.' });
+  const jid = jobs.enqueue(one.id, 'answers', { ids: fb.map((f) => f.id), where: 'session' });
+  const p = jobs.sessionPrompt(jobs.job(jid));
+  assert.match(p, new RegExp(`job import ${jid} --file - <<'JSON'`));
+  assert.match(p, /do not change files, commit, push or post/);
+  const r = spawnSync(process.execPath, [path.join(HERE, '../scripts/pdk.mjs'), 'job', 'import', String(jid), '--file', '-'], {
+    input: JSON.stringify({ answers: fb.map((f) => ({ feedbackId: f.id, verdict: 'EXPLAIN', reply: `From the session ${f.id}` })) }), encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(db.feedback(fb[0].id).reply, 'Mine.');
+  assert.match(db.feedback(fb[0].id).assessment.suggested, /From the session/);
+  assert.equal(db.feedback(fb[1].id).reply_by, 'session');
+  jobs.dispatch(new Map()); assert.equal(jobs.job(jid).status, 'queued', 'session jobs never take a headless worker');
+});
+
+test('attaching a Claude worktree resumes its earlier conversation (own, or the one whose subagent made it)', () => {
+  const cfg = path.join(TMP, 'claude-config'); process.env.CLAUDE_CONFIG_DIR = cfg;
+  const enc = (p) => p.replace(/[^A-Za-z0-9]/g, '-');
+  // A subagent's worktree: its history is with the parent conversation, which ran elsewhere.
+  const agentWt = path.join(CO, '.claude', 'worktrees', 'agent-abc123');
+  sh(CO, 'worktree', 'add', '-q', '-b', 'worktree-agent-abc123', agentWt, 'master');
+  const parentCwd = path.join(TMP, 'parent-cwd'); fs.mkdirSync(parentCwd);
+  const pd = path.join(cfg, 'projects', enc(parentCwd)); const sid = '11111111-2222-3333-4444-555555555555';
+  fs.mkdirSync(path.join(pd, sid, 'subagents'), { recursive: true });
+  fs.writeFileSync(path.join(pd, `${sid}.jsonl`), `{"type":"mode"}\n{"type":"user","cwd":${JSON.stringify(parentCwd)}}\n`);
+  fs.writeFileSync(path.join(pd, sid, 'subagents', 'agent-abc123.meta.json'), JSON.stringify({ worktreePath: agentWt, description: 'Fix it' }));
+  const c = git.previousConversation(agentWt);
+  assert.equal(c.id, sid); assert.equal(c.cwd, parentCwd); assert.match(c.why, /subagent/);
+  const r = db.run(`INSERT INTO items (repo, title, state, branch, worktree, created_at, updated_at) VALUES ('o/r','x','LOCAL','worktree-agent-abc123',?,?,?)`, agentWt, db.now(), db.now());
+  const id = Number(r.lastInsertRowid);
+  desk.adoptConversation(id);
+  const it = db.item(id);
+  assert.equal(it.claude_session, sid); assert.equal(it.claude_mode, 'adopted'); assert.equal(it.claude_cwd, parentCwd);
+  assert.match(work.preset(id, 'adopted'), new RegExp(`worktree is ${agentWt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  // A worktree with its own conversation resumes that one, in place.
+  const own = path.join(cfg, 'projects', enc(CLAUDE_WT)); fs.mkdirSync(own, { recursive: true });
+  fs.writeFileSync(path.join(own, 'aaaaaaaa-0000-0000-0000-000000000000.jsonl'), '{}\n');
+  assert.deepEqual([git.previousConversation(CLAUDE_WT).id, git.previousConversation(CLAUDE_WT).cwd], ['aaaaaaaa-0000-0000-0000-000000000000', CLAUDE_WT]);
+  delete process.env.CLAUDE_CONFIG_DIR;
+});
