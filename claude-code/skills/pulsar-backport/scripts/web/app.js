@@ -90,10 +90,18 @@ try { S.sid = localStorage.getItem('bpt-session'); S.tab = localStorage.getItem(
 // A click marks the button busy at once (spinner, further clicks ignored). The requests its handler starts belong to
 // it; the button stays busy until they and the handler are done. Background jobs show in the header and the tab icon.
 const FG = { n: 0, btn: null };
+// The tab icon (web/favicon.svg) with a badge for the state: background jobs running (amber dot), a foreground
+// action in progress (amber ring over a dimmed icon).
+const ICON_BASE = '<rect x="1" y="1" width="30" height="30" rx="7" fill="#7a4bb5"/>'
+  + '<g stroke="#fff" stroke-width="2.4" stroke-linecap="round" fill="none"><path d="M8.5 4.5v23"/><path d="M23.5 24.5v3"/>'
+  + '<path d="M11.4 9.5c7 0 12.1 1.6 12.1 7.4" stroke-width="2"/><path d="M21 14.6l2.5 2.6 2.5-2.6" stroke-width="2" stroke-linejoin="round"/></g>'
+  + '<circle cx="8.5" cy="9.5" r="3" fill="#f2b33d" stroke="#fff" stroke-width="1.6"/><circle cx="23.5" cy="21.5" r="3" fill="#f2b33d" stroke="#fff" stroke-width="1.6"/>';
+const svgIcon = (body) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">${body}</svg>`;
 const ICON = {
-  idle: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5" fill="#2f5bd3"/><path d="M5 8h6M8 5v6" stroke="#fff" stroke-width="1.8"/></svg>',
-  bg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5" fill="#2f5bd3"/><circle cx="8" cy="8" r="3" fill="#fbf0d9"/></svg>',
-  fg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="#c9cfdb" stroke-width="2.5"/><path d="M8 2a6 6 0 0 1 6 6" fill="none" stroke="#2f5bd3" stroke-width="2.5" stroke-linecap="round"/></svg>',
+  idle: svgIcon(ICON_BASE),
+  bg: svgIcon(`${ICON_BASE}<circle cx="25.2" cy="6.8" r="4.2" fill="#f2b33d" stroke="#fff" stroke-width="1.6"/>`),
+  fg: svgIcon(`<g opacity="0.45">${ICON_BASE}</g><circle cx="16" cy="16" r="9" fill="none" stroke="#fff" stroke-width="3.5" opacity="0.6"/>`
+    + '<path d="M16 7a9 9 0 0 1 9 9" fill="none" stroke="#f2b33d" stroke-width="3.5" stroke-linecap="round"/>'),
 };
 let iconState = null;
 function updateIndicators() {

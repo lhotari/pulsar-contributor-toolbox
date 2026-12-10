@@ -16,7 +16,7 @@ import * as report from './report.mjs';
 import { listenConfig, listenAll, allowedHosts, hostOf, urlFor } from './listen.mjs';
 
 const WEB = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
 
 /** The running server (pid alive) and its link, or null. */
 export function serverInfo() {

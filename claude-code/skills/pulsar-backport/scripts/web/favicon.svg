@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- Pulsar backports: a commit on master (left) cherry-picked onto a release branch (right). Keep in step with ICON in app.js. -->
+  <rect x="1" y="1" width="30" height="30" rx="7" fill="#7a4bb5"/>
+  <g stroke="#fff" stroke-width="2.4" stroke-linecap="round" fill="none">
+    <path d="M8.5 4.5v23"/>
+    <path d="M23.5 24.5v3"/>
+    <path d="M11.4 9.5c7 0 12.1 1.6 12.1 7.4" stroke-width="2"/>
+    <path d="M21 14.6l2.5 2.6 2.5-2.6" stroke-width="2" stroke-linejoin="round"/>
+  </g>
+  <circle cx="8.5" cy="9.5" r="3" fill="#f2b33d" stroke="#fff" stroke-width="1.6"/>
+  <circle cx="23.5" cy="21.5" r="3" fill="#f2b33d" stroke="#fff" stroke-width="1.6"/>
+</svg>
