@@ -59,6 +59,14 @@ export function laneReport(sid, branch) {
   w.push(...(byCompat('breaking').length ? compatList(byCompat('breaking')) : [analyzed.length ? 'None found in the analyzed picks.' : 'Not analyzed yet.']), '');
   if (byCompat('behavior').length) { w.push('### Behavior changes (compatible)\n'); w.push(...compatList(byCompat('behavior')), ''); }
 
+  // Unattended mode: what autopilot decided on its own, for the user to check.
+  const auto = db.all(`SELECT ts, message FROM events WHERE session_id = ? AND branch = ? AND json_extract(data, '$.autoDecision') IS NOT NULL ORDER BY id`, sid, branch);
+  if (auto.length) {
+    w.push('## Decided by autopilot\n');
+    w.push('Decisions taken without the user (unattended mode): the recommended option, or leaving a PR out after repeated attempts or to avoid a pick/drop loop.\n');
+    w.push(...auto.map((e) => `- ${e.ts.slice(0, 16).replace('T', ' ')} UTC: ${linkPrNumbers(one(e.message.replace(/^Autopilot decided: /, '')))}`), '');
+  }
+
   w.push(...ciw.lines);
   if (reverted.length) {
     w.push('## Reverted\n');

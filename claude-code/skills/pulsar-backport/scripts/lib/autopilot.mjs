@@ -6,6 +6,7 @@ import * as jobs from './jobs.mjs';
 import * as lane from './lane.mjs';
 import * as plan from './plan.mjs';
 import * as review from './review.mjs';
+import * as control from './control.mjs';
 
 const POLL_MS = Number(process.env.BPT_POLL_MS || 5 * 60 * 1000);
 const REVIEWS = ['picked', 'verified', 'testing', 'ci-failed', 'ci-green'];
@@ -22,6 +23,8 @@ export function advance(sid, { force = false } = {}) {
   if (cfg.archived) return [{ note: 'the session is archived (read-only)' }];
   if (s.status !== 'backporting') return [{ note: 'the session is still planning; start backporting first' }];
   const steps = [];
+  // Unattended mode: the open decisions are taken first (recommended option, capped, then leave the PR out).
+  if (cfg.autoDecide) for (const x of control.autoDecide(sid)) steps.push({ branch: null, note: x.error ? `could not decide ${x.key}: ${x.error}` : `decided ${x.key} → ${x.option} (${x.why})` });
   const lanes = db.all('SELECT * FROM lanes WHERE session_id = ? ORDER BY seq', sid).map((l) => ({ ...l, ci: db.J(l.ci, {}) }));
   for (const l of lanes) {
     const b = l.branch;

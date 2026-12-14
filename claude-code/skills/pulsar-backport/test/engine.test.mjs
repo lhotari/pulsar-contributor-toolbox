@@ -499,6 +499,65 @@ test('while backporting: late picks go in master order, drops rebuild the lane, 
   assert.equal(db.get('SELECT decision FROM targets WHERE session_id = ? AND pr = 110 AND branch = ?', sid, B).decision, 'backport', 'decisions stay');
 });
 
+test('unattended mode takes the recommended options, without pick/drop loops, and stops repeating itself', async () => {
+  const control = await import('../scripts/lib/control.mjs');
+  const sid = 'unattended-session'; const B = 'branch-4.2';
+  plan.createSession({ id: sid, repo, remote: 'origin', sincePr: 111, branches: plan.parseBranches('branch-4.2:4.2.7') });
+  plan.discover(sid, { log: () => {}, blame: false });
+  plan.setDecisions(sid, [[112, 'skip'], [113, 'backport'], [114, 'backport'], [115, 'backport']].map(([pr, decision]) => ({ pr, branch: B, decision })));
+  db.run(`UPDATE sessions SET status = 'backporting' WHERE id = ?`, sid);
+  plan.saveConfig(sid, { buildCheck: false, diffReview: false });
+  lane.startLane(sid, B, { log: () => {} });
+  assert.equal(lane.pickAll(sid, B, { log: () => {} }).last.status, 'done');
+  const pick = (pr) => lane.lanePicks(sid, B).find((p) => p.pr === pr);
+  assert.deepEqual(control.autoDecide(sid), [], 'off unless the session turns it on');
+  plan.saveConfig(sid, { autoDecide: true });
+
+  // #113 is dropped; later #114 turns out to need it. Backporting #113 first is recommended, but bringing back a
+  // PR that was left out is the start of a pick/drop loop: autopilot picks #114 without it instead.
+  lane.dropPick(sid, B, 113, 'not needed on 4.2');
+  assert.equal(lane.pickAll(sid, B, { log: () => {} }).last.status, 'done');
+  db.run(`INSERT INTO deps (session_id, pr, depends_on, branch, source, detail, phase, status, created_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+    sid, 114, 113, B, 'blame', 'Foo.java', 'backport', 'open', db.now());
+  db.run(`UPDATE picks SET status = 'blocked', detail = json_set(detail, '$.unmet', json(?)) WHERE session_id = ? AND branch = ? AND pr = 114`,
+    JSON.stringify([{ depends_on: 113, source: 'blame', decision: 'skip' }]), sid, B);
+  db.updateLane(sid, B, { phase: 'needs-attention' });
+  const blocked = control.list(sid).find((d) => d.key === `blocked:${B}:114`);
+  assert.equal(blocked.options.find((o) => o.recommended).id, 'add:113', 'the recommendation is to backport #113');
+  const r = control.autoDecide(sid);
+  assert.equal(r[0].option, 'Pick #114 without it'); assert.match(r[0].why, /no pick\/drop loop/);
+  assert.equal(pick(113).status, 'skipped'); assert.notEqual(pick(114).status, 'blocked');
+  assert.ok(control.leftOut(sid, B).has(113));
+  // #114 is back after picking finished: re-picking it (it was never left out) is fine.
+  db.updateLane(sid, B, { phase: 'picked' });
+  assert.equal(control.autoDecide(sid)[0].option, 'Re-pick in master order');
+  assert.equal(control.autoDecide(sid).length, 0, 'the lane has work queued');
+  db.run(`UPDATE jobs SET status = 'done' WHERE session_id = ? AND status = 'queued'`, sid);
+  assert.equal(lane.pickAll(sid, B, { log: () => {} }).last.status, 'done');
+
+  // A worker question that only a typed answer settles gets the unattended reply: the worker decides itself.
+  const j1 = jobs.enqueue(sid, B, 'resolve', { pr: 115 }); jobs.finish(j1, 'waiting', { question: 'what now?' });
+  assert.deepEqual(control.autoDecide(sid).map((x) => x.why), ['unattended reply'], 'one decision per lane per tick');
+  assert.equal(jobs.job(j1).status, 'queued'); assert.match(jobs.job(j1).args.reply, /unattended run/);
+  // The same decision is taken at most autoDecideMax times; with nothing to leave out it then waits for the user.
+  jobs.finish(j1, 'waiting', { question: 'what now?' }); assert.equal(control.autoDecide(sid).length, 1);
+  jobs.finish(j1, 'waiting', { question: 'what now?' }); assert.deepEqual(control.autoDecide(sid), []);
+  assert.equal(jobs.job(j1).status, 'waiting');
+  // With a way to leave the PR out, the capped decision falls back to it.
+  jobs.cancel(j1);
+  const j2 = jobs.enqueue(sid, B, 'resolve', { pr: 115 });
+  jobs.finish(j2, 'waiting', { question: 'still stuck', proposals: control.parseProposals('rerun,drop:115', 115) });
+  const r2 = control.autoDecide(sid);
+  assert.equal(r2[0].option, 'Drop #115 from this branch'); assert.match(r2[0].why, /leaving #115 out/);
+  assert.equal(pick(115).status, 'skipped');
+  assert.ok(control.autoDecisions(sid).length >= 4);
+  const { laneReport } = await import('../scripts/lib/report.mjs');
+  assert.match(laneReport(sid, B), /## Decided by autopilot[^]*without it[^]*no pick\/drop loop/);
+  // Finalize is never decided here.
+  db.updateLane(sid, B, { phase: 'ready' });
+  assert.deepEqual(control.autoDecide(sid).filter((x) => /^ready:/.test(x.key)), []);
+});
+
 test('a dependency left out in review is not asked again: the pick goes on without it', async () => {
   const control = await import('../scripts/lib/control.mjs');
   const sid = 'excluded-session'; const B = 'branch-4.2';

@@ -290,6 +290,119 @@ export function recommendationIn(text) {
   return m ? m[1].replace(/^(I(?:'d| would)? recommend(?: that)?|I suggest|Recommendation:)\s*/i, '').replace(/^./, (c) => c.toUpperCase()).trim() || null : null;
 }
 
+/**
+ * Unattended mode (session config `autoDecide`, with autopilot on): take every open decision as the user would
+ * by clicking its recommended option, so a backport runs overnight without anyone answering. Guards:
+ * - Finalize is never decided here (autoFinalize pushes release branches; it stays a separate setting), nor is any
+ *   option that asks for confirmation or a required answer.
+ * - A worker question whose recommended answer is a typed reply gets an "unattended" reply telling the worker to
+ *   decide itself or propose leaving the pick out.
+ * - The same decision (kind, branch, PR) is taken at most `autoDecideMax` times (default 2), and a PR gets at most
+ *   `autoDecidePerPr` automatic decisions of any kind (default 6). After that it falls back to leaving the PR out of
+ *   the branch (`autoDecideFallback`: 'leave-out', the default, or 'wait'), so one stuck pick cannot loop all night
+ *   or hold up the rest of the lane. Decisions with nothing to leave out wait.
+ * - No pick/drop loops: a PR that was left out of a lane (by anyone, at any time) is never brought back in by
+ *   autopilot (re-pick, pick on top, keep, backport it as a dependency). The blocked pick goes on without it, or
+ *   the PR stays out. Leaving out is final for autopilot, so every PR changes direction at most once.
+ * - One decision per lane per tick, and none while the lane has a queued or running job.
+ * Every decision taken is an event with `data.autoDecision`, listed by `autoDecisions(sid)`.
+ */
+export const UNATTENDED_REPLY = 'Nobody can answer right now: this is an unattended run. Decide yourself, taking the most conservative choice that keeps the intent of the master change and the rules of your job (never weaken a test, never push). If the pick cannot be finished without a decision only the user can make, end with job ask and --propose (drop:<pr> to leave it out, or dep:<pr>:<dep>), so the engine can take the proposal.';
+
+const autoKey = (d) => `${d.kind}:${d.branch || ''}:${d.pr ?? d.key}`;
+const autoCount = (sid, k) => db.get(`SELECT COUNT(*) n FROM events WHERE session_id = ? AND json_extract(data, '$.autoDecision') = ?`, sid, k).n;
+
+function leaveOutOption(d) {
+  if (!d.pr) return null;
+  return d.options.find((o) => ['skip', 'drop'].includes(o.id))
+    || d.options.find((o) => /^p\d+$/.test(o.id) && o.label === `Drop #${d.pr} from this branch`)
+    || null;
+}
+
+/** What an option does to the lane: brings a PR in (pick, re-pick, backport a dependency) or leaves one out. */
+export function effectOf(d, o) {
+  let m;
+  if ((m = o.id.match(/^add:(\d+)$/))) return { pr: Number(m[1]), dir: 'in' };
+  if ((m = o.id.match(/^drop:(\d+)$/))) return { pr: Number(m[1]), dir: 'out' };
+  if (['repick', 'pick', 'on-top', 'keep'].includes(o.id) && d.pr) return { pr: d.pr, dir: 'in' };
+  if (['skip', 'drop'].includes(o.id) && d.pr) return { pr: d.pr, dir: 'out' };
+  if ((m = String(o.label).match(/^Backport #(\d+) (?:before|first)/))) return { pr: Number(m[1]), dir: 'in' };
+  if ((m = String(o.label).match(/^Drop #(\d+)\b/))) return { pr: Number(m[1]), dir: 'out' };
+  return null;
+}
+
+/**
+ * PRs left out of a lane at any point of the session, by anyone: skipped or dropped picks, now or earlier (a PR
+ * re-picked since still counts). Autopilot never brings one of them back in by itself: picked → left out →
+ * picked again is the loop unattended mode must not run.
+ */
+export function leftOut(sid, branch) {
+  const out = new Set(lane.lanePicks(sid, branch).filter((p) => p.status === 'skipped').map((p) => p.pr));
+  for (const e of db.all('SELECT message, data FROM events WHERE session_id = ? AND branch = ?', sid, branch)) {
+    const eff = db.J(e.data, {})?.effect;
+    if (eff?.dir === 'out') out.add(eff.pr);
+    for (const m of e.message.matchAll(/^#(\d+) skipped:/g)) out.add(Number(m[1]));
+    const dropped = e.message.match(/\bdropped ((?:#\d+(?:, )?)+)/);
+    if (dropped) for (const m of dropped[1].matchAll(/#(\d+)/g)) out.add(Number(m[1]));
+  }
+  return out;
+}
+
+export function autoDecide(sid) {
+  const cfg = db.session(sid).config;
+  if (!cfg.autoDecide) return [];
+  const num = (v, dflt) => (Number.isFinite(Number(v)) && v !== null && v !== '' ? Number(v) : dflt);
+  const max = num(cfg.autoDecideMax, 2); const perPr = num(cfg.autoDecidePerPr, 6);
+  const fallback = cfg.autoDecideFallback || 'leave-out';
+  const out = []; const touched = new Set();
+  const busy = (b) => !!db.get(`SELECT 1 FROM jobs WHERE session_id = ? AND IFNULL(branch, '') = IFNULL(?, '') AND status IN ('queued', 'running')`, sid, b || null);
+  for (const d0 of pending(sid)) {
+    // An earlier choice may have settled this one already (a rebuilt lane, an answered question).
+    const d = pending(sid).find((x) => x.key === d0.key);
+    if (!d || d.kind === 'ready') continue;
+    // One decision per lane per tick, and none while the lane works: a second one could supersede the job the first
+    // started (a rebuild cancels queued jobs). The next tick sees the lane as that work left it.
+    if (touched.has(d.branch || '') || busy(d.branch)) continue;
+    const k = autoKey(d); const n = autoCount(sid, k);
+    const prN = d.pr ? db.get(`SELECT COUNT(*) n FROM events WHERE session_id = ? AND branch IS ? AND json_extract(data, '$.autoDecision') IS NOT NULL AND json_extract(data, '$.pr') = ?`, sid, d.branch || null, d.pr).n : 0;
+    const gone = d.branch ? leftOut(sid, d.branch) : new Set();
+    // No loops: never bring back in a PR that was left out of this lane.
+    const allowed = (o) => { const e = effectOf(d, o); return !(e?.dir === 'in' && gone.has(e.pr)); };
+    let o = null; let text; let why;
+    if (n < max && prN < perPr) {
+      const rec = d.options.find((x) => x.recommended);
+      if (rec && !allowed(rec)) {
+        const e = effectOf(d, rec);
+        // A dependency that was left out: pick without it; anything else that was left out: leave it out again.
+        o = d.options.find((x) => x.id === 'dismiss') || (e.pr !== d.pr && d.options.find((x) => x.id === 'reply')) || leaveOutOption(d);
+        if (o?.id === 'reply') text = `#${e.pr} was left out of ${d.branch} earlier and stays out (unattended run). Finish #${d.pr} without it, or end with job ask --propose drop:${d.pr}.`;
+        why = `#${e.pr} was left out of ${d.branch} before; not bringing it back (no pick/drop loop)`;
+      } else if (rec && !rec.confirm && (!rec.input || rec.optional)) { o = rec; why = 'recommended'; }
+      else if (rec?.id === 'reply') { o = rec; text = UNATTENDED_REPLY; why = 'unattended reply'; }
+    } else if (fallback === 'leave-out') {
+      o = leaveOutOption(d);
+      why = n >= max ? `taken ${n} time(s) already; leaving #${d.pr} out` : `${prN} automatic decisions on #${d.pr} already; leaving it out`;
+    }
+    if (!o || !allowed(o)) continue;
+    const effect = effectOf(d, o);
+    try {
+      touched.add(d.branch || '');
+      apply(sid, d.key, o.id, text);
+      db.event(sid, `Autopilot decided: ${d.title} → ${o.label} (${why})`, { branch: d.branch || null, level: 'warn', data: { autoDecision: k, option: o.id, pr: d.pr || null, effect } });
+      out.push({ key: d.key, option: o.label, why });
+    } catch (e) {
+      db.event(sid, `Autopilot could not decide ${d.title} → ${o.label}: ${e.message}`, { branch: d.branch || null, level: 'error', data: { autoDecision: k, option: o.id, pr: d.pr || null, error: true } });
+      out.push({ key: d.key, error: e.message });
+    }
+  }
+  return out;
+}
+
+/** The decisions autopilot took (unattended mode), oldest first: for the morning after. */
+export function autoDecisions(sid) {
+  return db.all(`SELECT ts, branch, level, message FROM events WHERE session_id = ? AND json_extract(data, '$.autoDecision') IS NOT NULL ORDER BY id`, sid);
+}
+
 /** Apply the recommended option of every decision that needs no typed input or confirmation. */
 export function applyRecommended(sid) {
   const done = []; const left = [];
