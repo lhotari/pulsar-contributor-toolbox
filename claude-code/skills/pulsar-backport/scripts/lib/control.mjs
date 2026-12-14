@@ -30,11 +30,38 @@ export function cancelPickJobs(sid, branch, pr, why) {
  * about that pick is answered by it: the waiting job is finished, so the decision does not stay open.
  */
 export function acceptAdaptation(sid, branch, pr, reason) {
+  // Without a typed reason, the resolver's recorded explanation of the differences is the reason.
+  const p = lane.lanePicks(sid, branch).find((x) => x.pr === pr);
+  reason = String(reason || '').trim() || (p?.detail.adaptations?.text ? `accepted as the resolver explained it: ${p.detail.adaptations.text}` : 'accepted by the user');
   lane.acceptIntent(sid, branch, pr, reason);
   const js = db.all(`SELECT id FROM jobs WHERE session_id = ? AND branch = ? AND status = 'waiting' AND json_extract(args, '$.pr') = ?`, sid, branch, pr);
   for (const j of js) jobs.finish(j.id, 'done', { summary: `the user accepted the adaptation: ${reason}` });
   return { answered: js.map((j) => j.id) };
 }
+
+/**
+ * Whether a user's answer (a reply, instructions, a recommendation they go with) asks to accept the adaptation.
+ * Workers cannot accept intent rules, so such an answer sent to a worker only comes back as the same question:
+ * the engine accepts it itself.
+ */
+export function asksToAccept(text) {
+  const t = String(text || '');
+  if (/\b(?:not|n't|never|no|without)\s+(?:\w+\s+){0,2}(?:accept|approv)/i.test(t)) return false;
+  return /\b(?:accept|approv)\w*\b/i.test(t) || /^\s*(?:lgtm|looks good)\b/i.test(t);
+}
+
+/** A pick's failing intent rules the user could accept (from its last build check, or its recorded adaptation). */
+const acceptable = (sid, b, pr) => {
+  const p = pr && b ? lane.lanePicks(sid, b).find((x) => x.pr === pr) : null;
+  if (!p) return false;
+  return (p.detail.build?.rules || []).some((r) => r.level === 'fail' && !r.accepted) || (!p.detail.build?.rules && !!p.detail.adaptations && !!p.picked_sha);
+};
+
+/** Accept the adaptation when the answer asks for it and there is something to accept; null otherwise. */
+const acceptIfAsked = (sid, b, pr, text) => {
+  if (!asksToAccept(text) || !acceptable(sid, b, pr)) return null;
+  try { return acceptAdaptation(sid, b, pr, text); } catch (e) { if (/no failing intent rule/.test(e.message)) return null; throw e; }
+};
 
 export function settle(sid, branch, why, except = null) {
   const run = db.get(`SELECT id, type FROM jobs WHERE session_id = ? AND branch = ? AND status = 'running'`, sid, branch);
@@ -87,16 +114,19 @@ export function pending(sid) {
     const props = j.result?.proposals || [];
     const done = (label) => { jobs.finish(j.id, 'done', { summary: `the user chose: ${label}` }); if (b) db.updateLane(sid, b, { attention: null }); };
     const rec = j.result?.recommendation || recommendationIn(j.result?.question);
+    const canAccept = acceptable(sid, b, j.args.pr);
+    const recAccepts = canAccept && asksToAccept(rec);
     add({ key: `job:${j.id}`, kind: 'question', branch: b, pr: j.args.pr || null, job: j.id,
       title: `${j.type}${j.args.pr ? ` #${j.args.pr}` : ''} asks`, text: j.result?.question || '', recommendation: rec,
       options: [
-        ...props.map((p, i) => ({ id: `p${i}`, label: proposalLabel(p), recommended: i === 0, run: () => { const r = runProposal(sid, b, p, j.id); if (jobs.job(j.id).status === 'waiting') done(proposalLabel(p)); return r; } })),
+        ...props.map((p, i) => ({ id: `p${i}`, label: proposalLabel(p), recommended: i === 0 && !recAccepts, run: () => { const r = runProposal(sid, b, p, j.id); if (jobs.job(j.id).status === 'waiting') done(proposalLabel(p)); return r; } })),
         ...(rec && !props.length ? [{ id: 'recommendation', label: 'Go with the recommendation', recommended: true,
-          run: () => { jobs.reply(j.id, `Go ahead with your recommendation: ${rec}`); if (b) db.updateLane(sid, b, { attention: null }); return {}; } }] : []),
-        ...(j.args.pr && b && (lane.lanePicks(sid, b).find((x) => x.pr === j.args.pr)?.detail.build?.rules || []).some((r) => r.level === 'fail' && !r.accepted)
-          ? [{ id: 'accept-intent', label: 'Accept the adaptation', input: 'Why the difference from master is right for this branch (each failing rule)',
-            run: (text) => { if (!text) throw new Error('say why'); return acceptAdaptation(sid, b, j.args.pr, text); } }] : []),
-        { id: 'reply', label: 'Reply to the worker', input: 'Your answer; the worker resumes with it', recommended: !props.length && !rec, run: (text) => { if (!text) throw new Error('write a reply'); jobs.reply(j.id, text); if (b) db.updateLane(sid, b, { attention: null }); return {}; } },
+          run: () => acceptIfAsked(sid, b, j.args.pr, rec) || (jobs.reply(j.id, `Go ahead with your recommendation: ${rec}`), b && db.updateLane(sid, b, { attention: null }), {}) }] : []),
+        ...(canAccept ? [{ id: 'accept-intent', label: 'Accept the adaptation', recommended: recAccepts, input: 'Why the difference from master is right for this branch (optional; default: the resolver\'s explanation)', optional: true,
+          run: (text) => acceptAdaptation(sid, b, j.args.pr, text) }] : []),
+        // A reply that asks to accept the adaptation is the user accepting it: a worker cannot, and would only ask again.
+        { id: 'reply', label: 'Reply to the worker', input: 'Your answer; the worker resumes with it', recommended: !props.length && !rec,
+          run: (text) => { if (!text) throw new Error('write a reply'); const acc = acceptIfAsked(sid, b, j.args.pr, text); if (acc) return acc; jobs.reply(j.id, text); if (b) db.updateLane(sid, b, { attention: null }); return {}; } },
         { id: 'cancel', label: 'Cancel the job', cls: 'ghost', run: () => { jobs.cancel(j.id); if (b) db.updateLane(sid, b, { attention: null }); return {}; } },
       ] });
   }
@@ -168,13 +198,15 @@ export function pending(sid) {
               : bf ? `Modules ${bf.modules.join(', ')}${bf.tests ? `, tests ${bf.tests}` : ''}; log ${bf.log}` : '',
             earlier.length ? `The failing lines come from earlier picks: ${earlier.map((x) => `#${x.pr} (${x.file.split('/').pop()}:${x.line})`).join(', ')}. Fix that pick, drop it, or backport what it is missing.` : ''].filter(Boolean).join(' '),
           options: [
-            { id: 'resolve', label: tries ? 'Resolve with Claude again' : 'Resolve with Claude', recommended: true, input: tries ? 'Instructions for the worker (optional)' : null, optional: true, run: (text) => enqueue(sid, b, 'resolve', { pr: p.pr, instructions: text || undefined }) },
+            // Instructions that ask to accept the adaptation are the user accepting it (a worker cannot).
+            { id: 'resolve', label: tries ? 'Resolve with Claude again' : 'Resolve with Claude', recommended: true, input: tries ? 'Instructions for the worker (optional)' : null, optional: true,
+              run: (text) => acceptIfAsked(sid, b, p.pr, text) || enqueue(sid, b, 'resolve', { pr: p.pr, instructions: text || undefined }) },
             ...hints.map((c) => ({ id: `add:${c.depends_on}`, label: `Backport #${c.depends_on} first`, run: () => { settle(sid, b, `#${c.depends_on} added before #${p.pr}`); return lane.addDependency(sid, b, p.pr, c.depends_on, `also changed ${c.file}, which conflicts`); } })),
             { id: 'resolved', label: 'I resolved it in the worktree', run: () => lane.markResolved(sid, b, p.pr) },
             ...earlier.map((x) => ({ id: `drop:${x.pr}`, label: `Drop #${x.pr} (the failing lines come from it)`, cls: 'ghost', confirm: `Drop #${x.pr}? The lane is rebuilt without it from its commit.`,
               run: () => { settle(sid, b, `#${x.pr} dropped`); return lane.dropPick(sid, b, x.pr, `its code fails the build check of #${p.pr}`); } })),
-            ...(bf?.rules || []).some((r) => r.level === 'fail' && !r.accepted) ? [{ id: 'accept-intent', label: 'Accept the adaptation', input: 'Why the difference from master is right for this branch (each failing rule)',
-              run: (text) => { if (!text) throw new Error('say why'); return acceptAdaptation(sid, b, p.pr, text); } }] : [],
+            ...(bf?.rules || []).some((r) => r.level === 'fail' && !r.accepted) ? [{ id: 'accept-intent', label: 'Accept the adaptation', input: 'Why the difference from master is right for this branch (optional; default: the resolver\'s explanation)', optional: true,
+              run: (text) => acceptAdaptation(sid, b, p.pr, text) }] : [],
             bf && !bf.stage?.startsWith('intent') ? { id: 'accept-build', label: 'Accept the failing check', input: 'Why it is not this pick (e.g. it fails on the branch too)', run: (text) => { if (!text) throw new Error('say why'); lane.acceptBuild(sid, b, p.pr, text); return {}; } } : null,
             { id: 'skip', label: `Leave #${p.pr} out`, cls: 'ghost', run: () => { if (p.status === 'needs-fix') return lane.dropPick(sid, b, p.pr, 'left out: could not be fixed'); lane.skipPick(sid, b, p.pr, 'left out: conflict'); return {}; } },
           ] });

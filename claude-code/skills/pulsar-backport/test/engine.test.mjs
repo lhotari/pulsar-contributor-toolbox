@@ -449,7 +449,7 @@ test('while backporting: late picks go in master order, drops rebuild the lane, 
   // it (here or from compare) answers the question.
   const rule = { rule: 'test-changed', file: 'FooTest.java', level: 'fail' };
   const failIntent = (r) => db.run(`UPDATE picks SET status = 'needs-fix', detail = json_set(detail, '$.build', json(?)) WHERE session_id = ? AND branch = ? AND pr = 115`,
-    JSON.stringify({ ok: false, stage: 'intent', output: 'test changed', rules: [r] }), sid, B);
+    JSON.stringify({ ok: false, stage: 'intent', output: 'test changed', rules: [r], at: db.now() }), sid, B);
   failIntent(rule);
   const aj = jobs.enqueue(sid, B, 'resolve', { pr: 115 });
   jobs.finish(aj, 'waiting', { question: 'only you can accept the adaptation', proposals: control.parseProposals('drop:115', 115) });
@@ -463,6 +463,32 @@ test('while backporting: late picks go in master order, drops rebuild the lane, 
   failIntent({ ...rule, file: 'BarTest.java' });
   assert.deepEqual(control.acceptAdaptation(sid, B, 115, 'from compare'), { answered: [aj2] });
   assert.equal(jobs.job(aj2).status, 'done');
+
+  // The user's answer counts wherever it asks to accept: a reply to the worker, going with a recommendation to
+  // accept, or resolve-again instructions. Workers cannot accept, so none of these goes to a worker.
+  const keysOf = () => pick(115).detail.intentAccepted.keys;
+  failIntent({ ...rule, file: 'ReplyTest.java' });
+  const aj3 = jobs.enqueue(sid, B, 'resolve', { pr: 115 }); jobs.finish(aj3, 'waiting', { question: 'only you can accept it' });
+  control.apply(sid, `job:${aj3}`, 'reply', 'accept the adaptation and continue');
+  assert.equal(jobs.job(aj3).status, 'done', 'answered, not sent back to the worker');
+  assert.equal(pick(115).status, 'picked'); assert.ok(keysOf().includes('test-changed:ReplyTest.java'));
+  failIntent({ ...rule, file: 'RecTest.java' });
+  const aj4 = jobs.enqueue(sid, B, 'resolve', { pr: 115 });
+  jobs.finish(aj4, 'waiting', { question: 'differs', recommendation: 'Accept the test-changed adaptation and keep the pick', proposals: control.parseProposals('drop:115', 115) });
+  const q4 = control.list(sid).find((d) => d.key === `job:${aj4}`);
+  assert.deepEqual(q4.options.filter((o) => o.recommended).map((o) => o.id), ['accept-intent'], 'the worker recommends accepting');
+  control.apply(sid, q4.key, 'accept-intent'); // no typed reason needed
+  assert.equal(jobs.job(aj4).status, 'done'); assert.ok(keysOf().includes('test-changed:RecTest.java'));
+  failIntent({ ...rule, file: 'AgainTest.java' });
+  control.apply(sid, `needs-fix:${B}:115`, 'resolve', 'Please accept the adaptation, it looks right');
+  assert.equal(db.get(`SELECT COUNT(*) n FROM jobs WHERE session_id = ? AND type = 'resolve' AND status = 'queued'`, sid).n, 0, 'no resolve job queued');
+  assert.equal(pick(115).status, 'picked'); assert.ok(keysOf().includes('test-changed:AgainTest.java'));
+  // A reply that does not accept still goes to the worker.
+  failIntent({ ...rule, file: 'NoTest.java' });
+  const aj5 = jobs.enqueue(sid, B, 'resolve', { pr: 115 }); jobs.finish(aj5, 'waiting', { question: 'differs' });
+  control.apply(sid, `job:${aj5}`, 'reply', 'do not accept it; port the helper instead');
+  assert.equal(jobs.job(aj5).status, 'queued'); assert.equal(pick(115).status, 'needs-fix');
+  jobs.cancel(aj5);
 
   // Abort: the lane is reset, its test PR closed and its branch deleted; the session is back in planning.
   const out = lane.abortBackport(sid, { cancel: (id) => jobs.cancel(id) });

@@ -686,17 +686,35 @@ export function followSource(sid, branch, pr) {
 }
 
 /**
+ * The intent rules a pick fails and the user has not accepted: from its last build check, or, when that has none
+ * (a resolver's `lane resolved` clears it, a worker asks before the check runs again), checked now at its commit.
+ */
+export function failingIntentRules(sid, branch, pr) {
+  const p = picks(sid, branch).find((x) => x.pr === pr);
+  if (!p) return [];
+  const stored = (p.detail.build?.rules || []).filter((r) => r.level === 'fail' && !r.accepted);
+  if (stored.length || p.detail.build?.rules || !p.picked_sha) return stored;
+  const l = db.lane(sid, branch);
+  if (!l.worktree) return [];
+  const intent = intentCheck({ repo: db.session(sid).config.repo, master: p.detail.master || p.source_sha, dir: l.worktree, picked: p.picked_sha, accepted: p.detail.intentAccepted?.keys || [] });
+  return intent.rules.filter((r) => r.level === 'fail' && !r.accepted);
+}
+
+/**
  * The user accepts the differences from master that fail the intent rules of a pick (the adaptation is right for
  * the branch). The accepted rules (rule and file) do not fail it again; the build check runs again from Maven on.
  */
 export function acceptIntent(sid, branch, pr, reason) {
   if (!reason) throw new Error('say why the adaptation is right');
   const p = picks(sid, branch).find((x) => x.pr === pr);
-  const fails = (p?.detail.build?.rules || []).filter((r) => r.level === 'fail' && !r.accepted);
+  const fails = failingIntentRules(sid, branch, pr);
   if (!fails.length) throw new Error(`#${pr} has no failing intent rule`);
   const keys = [...new Set([...(p.detail.intentAccepted?.keys || []), ...fails.map(ruleKey)])];
-  setPick(sid, branch, pr, { status: 'picked', detail: { ...p.detail, build: undefined, intentAccepted: { keys, reason, at: db.now(), rules: fails } } });
-  db.updateLane(sid, branch, { phase: 'picking', attention: null });
+  // A pick that failed its build check on the intent rules goes on (the build check runs again from Maven on); one
+  // still being resolved keeps its status, and the accepted rules do not fail it once it is resolved.
+  const resume = p.status === 'needs-fix' || p.status === 'picked';
+  setPick(sid, branch, pr, { ...(resume ? { status: 'picked' } : {}), detail: { ...p.detail, ...(resume ? { build: undefined } : {}), intentAccepted: { keys, reason, at: db.now(), rules: fails } } });
+  if (resume) db.updateLane(sid, branch, { phase: 'picking', attention: null });
   db.event(sid, `#${pr}: adaptation accepted (${fails.map((r) => r.rule).join(', ')}): ${reason}`, { branch, level: 'warn' });
 }
 
