@@ -403,7 +403,7 @@ export function rewind(sid, branch, { drop = [], before = null, reason = '' } = 
   const dir = l.worktree;
   let st = g.state(dir);
   if (st.rebasing) throw new Error('a rebase is in progress in the lane worktree; finish or abort it first');
-  if (st.cherryPicking) g.git(dir, ['cherry-pick', '--abort'], { allowFail: true });
+  if (st.cherryPicking) g.abortCherryPick(dir);
   st = g.state(dir);
   if (st.dirty) throw new Error('the lane worktree has uncommitted changes; commit or discard them first');
   const dropSet = new Set(drop.map(Number));
@@ -427,7 +427,7 @@ export function rewind(sid, branch, { drop = [], before = null, reason = '' } = 
     if (orphans.length) {
       const rr = g.cherryPick(dir, orphans, { trailer: false });
       if (!rr.ok) {
-        g.git(dir, ['cherry-pick', '--abort'], { allowFail: true }); g.git(dir, ['reset', '--quiet', '--hard', head0]);
+        g.abortCherryPick(dir); g.git(dir, ['reset', '--quiet', '--hard', head0]);
         throw new Error(`cannot rebuild the lane: ${orphans.map(g.short).join(', ')} no longer applies${rr.empty ? ' (empty)' : ''} once ${[...dropSet].map((x) => `#${x}`).join(', ')} is dropped; restored ${g.short(head0)}`);
       }
     }
@@ -802,7 +802,7 @@ export function skipPick(sid, branch, pr, reason) {
   const l = db.lane(sid, branch); const p = picks(sid, branch).find((x) => x.pr === pr);
   if (!p) throw new Error(`#${pr} is not a pick of ${branch}`);
   if (COMMITTED.includes(p.status)) throw new Error(`#${pr} is already committed (${g.short(p.picked_sha)}); drop it instead (the lane is rebuilt from it)`);
-  if (l.worktree && p.status === 'conflict' && g.state(l.worktree).cherryPicking) g.git(l.worktree, ['cherry-pick', '--abort']);
+  if (l.worktree && p.status === 'conflict' && g.state(l.worktree).cherryPicking) g.abortCherryPick(l.worktree);
   setPick(sid, branch, pr, { status: 'skipped', detail: { ...p.detail, reason } });
   db.run(`UPDATE targets SET decision = 'skip', decision_source = 'user', decision_note = ?, decided_at = ? WHERE session_id = ? AND pr = ? AND branch = ?`,
     `skipped while backporting: ${reason}`, db.now(), sid, pr, branch);

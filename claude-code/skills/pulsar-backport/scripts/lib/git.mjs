@@ -198,11 +198,24 @@ export function state(cwd) {
   const gd = git(cwd, ['rev-parse', '--git-dir']);
   const abs = gd.startsWith('/') ? gd : `${cwd}/${gd}`;
   return {
+    gitDir: abs,
     cherryPicking: fs.existsSync(`${abs}/CHERRY_PICK_HEAD`),
     rebasing: fs.existsSync(`${abs}/rebase-merge`) || fs.existsSync(`${abs}/rebase-apply`),
     dirty: git(cwd, ['status', '--porcelain', '--untracked-files=no']) !== '',
     head: rev(cwd, 'HEAD'),
   };
+}
+
+/**
+ * Abort a cherry-pick in progress and leave the worktree clean at HEAD. `cherry-pick --abort` resets with --merge,
+ * which refuses when a file has unstaged edits on top of staged ones (a resolver stopped half-way: "Entry ... not
+ * uptodate. Cannot merge."); those edits belong to the abandoned pick, so they are discarded with it.
+ */
+export function abortCherryPick(cwd) {
+  if (!fs.existsSync(`${state(cwd).gitDir}/CHERRY_PICK_HEAD`)) return;
+  if (git(cwd, ['cherry-pick', '--abort'], { allowFail: true }).ok) return;
+  git(cwd, ['reset', '--quiet', '--hard', 'HEAD']);
+  git(cwd, ['cherry-pick', '--quit'], { allowFail: true });
 }
 
 export function cherryPick(cwd, sha, { trailer = true } = {}) {
