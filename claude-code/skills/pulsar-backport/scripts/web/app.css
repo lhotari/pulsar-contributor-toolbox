@@ -228,3 +228,6 @@ html.fgBusy, html.fgBusy * { cursor: progress !important; }
 .instructions > summary { cursor: pointer; }
 .instructions textarea { width: 100%; margin: 6px 0; font: inherit; }
 #newForm textarea { width: 100%; font: inherit; }
+.askDecision { margin-top: 8px; }
+.askDecision .askBox { display: flex; }
+.askDecision .askBox input.ask { flex: 1; width: auto; min-width: 240px; }

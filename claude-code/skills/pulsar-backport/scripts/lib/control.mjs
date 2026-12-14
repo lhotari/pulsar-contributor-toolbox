@@ -363,6 +363,8 @@ export function autoDecide(sid) {
     // One decision per lane per tick, and none while the lane works: a second one could supersede the job the first
     // started (a rebuild cancels queued jobs). The next tick sees the lane as that work left it.
     if (touched.has(d.branch || '') || busy(d.branch)) continue;
+    // Someone is asking about this decision: they are deciding it themselves.
+    if (db.get(`SELECT 1 FROM jobs WHERE session_id = ? AND type = 'ask' AND status IN ('queued', 'running') AND json_extract(args, '$.key') = ?`, sid, d.key)) continue;
     const k = autoKey(d); const n = autoCount(sid, k);
     const prN = d.pr ? db.get(`SELECT COUNT(*) n FROM events WHERE session_id = ? AND branch IS ? AND json_extract(data, '$.autoDecision') IS NOT NULL AND json_extract(data, '$.pr') = ?`, sid, d.branch || null, d.pr).n : 0;
     const gone = d.branch ? leftOut(sid, d.branch) : new Set();
@@ -416,7 +418,33 @@ export function applyRecommended(sid) {
   return { done, left };
 }
 
-/** JSON for the UI and the CLI (without the run functions). */
+/** Questions asked about decisions (ask jobs), by decision key, oldest first. */
+export function asks(sid) {
+  const by = new Map();
+  for (const x of db.all(`SELECT id, status, args, result, created_at FROM jobs WHERE session_id = ? AND type = 'ask' ORDER BY id`, sid)) {
+    const a = db.J(x.args, {}); const r = db.J(x.result, {}) || {};
+    if (!by.has(a.key)) by.set(a.key, []);
+    by.get(a.key).push({ job: x.id, status: x.status, question: a.question, answer: a.answer || null, summary: r.summary || r.error || null, at: a.answeredAt || x.created_at });
+  }
+  return by;
+}
+
+/**
+ * Ask a read-only Claude worker about a decision before making it. The decision stays open; the answer shows with
+ * it, and a follow-up question gets the earlier questions and answers.
+ */
+export function askAbout(sid, key, question) {
+  question = String(question || '').trim();
+  if (!question) throw new Error('write a question');
+  const d = list(sid).find((x) => x.key === key);
+  if (!d) throw new Error('that decision is no longer pending; refresh');
+  const decision = { title: d.title, text: d.text, recommendation: d.recommendation || null, job: d.job || null,
+    options: d.options.map(({ id, label, recommended, input, confirm }) => ({ id, label, recommended: !!recommended, input: input || null, confirm: confirm || null })) };
+  return { job: jobs.enqueue(sid, null, 'ask', { key, branch: d.branch || null, pr: d.pr || null, question, decision }) };
+}
+
+/** JSON for the UI and the CLI (without the run functions), with the questions asked about each decision. */
 export function list(sid) {
-  return pending(sid).map((d) => ({ ...d, options: d.options.map(({ run, ...o }) => o) }));
+  const qa = asks(sid);
+  return pending(sid).map((d) => ({ ...d, options: d.options.map(({ run, ...o }) => o), asks: qa.get(d.key) || [] }));
 }

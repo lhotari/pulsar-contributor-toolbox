@@ -346,8 +346,33 @@ async function continueRecommended(list) {
     S.plan = null; await refresh(true);
   } catch (e) { toast(e.message, true); }
 }
+// Questions about a decision before making it: a read-only Claude worker answers; the decision stays open.
+function askBlock(d) {
+  const asks = d.asks || [];
+  const q = h('input', { class: 'ask', type: 'text', placeholder: 'Ask about this decision before deciding (e.g. what does dropping it cost? is the dependency really needed?)',
+    'aria-label': 'Question about this decision', draft: draft(`ask:${d.key}`, `Question about ${d.title}`, 'session'),
+    onkeydown: (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); go.click(); } } });
+  const go = h('button', { title: 'A Claude worker reads the decision, the lane, the pick, the job logs and the PR (read only) and answers. It decides nothing; follow-up questions see the earlier answers.',
+    onclick: async () => {
+      const question = q.value.trim(); if (!question) { q.focus(); return; }
+      try { const r = await api(`sessions/${S.sid}/action`, { action: 'ask-decision', args: { key: d.key, question } }); q.value = ''; draftSaved(q); toast(`Asked (job ${r.job})`); await refresh(true); }
+      catch (e) { toast(e.message, true); }
+    } }, asks.length ? 'Ask a follow-up' : 'Ask');
+  const items = asks.map((a, i) => {
+    const busy = ['queued', 'running'].includes(a.status);
+    const open = S.askOpen?.has(a.job) ?? (i === asks.length - 1);
+    return h('details', { class: 'explanation', open, ontoggle: (ev) => (S.askOpen ||= new Map()).set(a.job, ev.target.open) },
+      h('summary', {}, h('b', {}, `Q: ${a.question}`), h('span', { class: 'muted small' }, ` ${busy ? '' : when(a.at)} · job ${a.job}${busy ? '' : a.answer ? '' : ` · ${a.status}`} `),
+        busy ? h('span', { class: 'small' }, h('span', { class: 'spin' }), `answering (${a.status}) `) : null,
+        h('a', { href: '#', class: 'small', onclick: (ev) => { ev.preventDefault(); openLog(a.job); } }, 'log')),
+      a.answer ? h('div', { class: 'report', html: mdToHtml(a.answer) }) : !busy && a.summary ? h('div', { class: 'muted small' }, ...linkPrs(a.summary)) : null);
+  });
+  return h('div', { class: 'askDecision' }, ...items, h('span', { class: 'askBox' }, q, go));
+}
 function renderNeeded(s) {
   const box = $('#needed'); const list = s.needed || [];
+  // Do not rebuild under the user's typing (a question being written).
+  if (list.length && box.contains(document.activeElement) && /^(TEXTAREA|INPUT)$/.test(document.activeElement.tagName)) return;
   box.hidden = !list.length; if (!list.length) { box.replaceChildren(); return; }
   const auto = list.filter(oneClick);
   box.replaceChildren(h('div', { class: 'needHead' }, h('h2', {}, `Decisions needed (${list.length})`), h('span', { class: 'grow' }),
@@ -360,7 +385,8 @@ function renderNeeded(s) {
         d.job ? h('a', { href: '#', class: 'small', onclick: (e) => { e.preventDefault(); openLog(d.job); } }, ` job ${d.job} log`) : null),
       d.text ? h('div', { class: 'needText' }, prose(d.text)) : null,
       rec ? h('div', { class: 'needRec' }, h('span', { class: 'muted' }, 'Recommended: '), h('b', {}, ...linkPrs(rec.label)), ...(d.recommendation && rec.id === 'recommendation' ? [' — ', ...linkPrs(d.recommendation)] : [])) : null,
-      h('div', { class: 'laneButtons' }, d.options.map((o) => h('button', { class: o.cls || (o.recommended ? 'primary' : ''), title: o.input || '', onclick: () => choose(d, o) }, o.label))));
+      h('div', { class: 'laneButtons' }, d.options.map((o) => h('button', { class: o.cls || (o.recommended ? 'primary' : ''), title: o.input || '', onclick: () => choose(d, o) }, o.label))),
+      askBlock(d));
   }));
 }
 

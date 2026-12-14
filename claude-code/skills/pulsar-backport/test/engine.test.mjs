@@ -551,6 +551,29 @@ test('unattended mode takes the recommended options, without pick/drop loops, an
   assert.equal(r2[0].option, 'Drop #115 from this branch'); assert.match(r2[0].why, /leaving #115 out/);
   assert.equal(pick(115).status, 'skipped');
   assert.ok(control.autoDecisions(sid).length >= 4);
+  // Asking about a decision before making it: a read-only worker answers, the decision stays open, a follow-up
+  // question carries the earlier answer, and unattended mode leaves a decision alone while it is being asked about.
+  const j3 = jobs.enqueue(sid, B, 'resolve', { pr: 114 });
+  jobs.finish(j3, 'waiting', { question: 'keep it?', recommendation: 'Keep the pick as it is' });
+  const key = `job:${j3}`;
+  assert.throws(() => control.askAbout(sid, key, '  '), /write a question/);
+  assert.throws(() => control.askAbout(sid, 'nope', 'why?'), /no longer pending/);
+  const { job: k1 } = control.askAbout(sid, key, 'What does dropping #114 cost?');
+  assert.equal(control.askAbout(sid, key, 'What does dropping #114 cost?').job, k1, 'the same question is not queued twice');
+  assert.equal(jobs.job(k1).branch, null, 'runs beside the lane jobs'); assert.ok(jobs.SIDE.includes('ask'));
+  const p1 = jobs.workerPrompt(jobs.job(k1));
+  assert.match(p1, /What does dropping #114 cost\?/); assert.match(p1, /Keep the pick as it is/); assert.match(p1, /read only/);
+  assert.match(p1, new RegExp(`decisions ${sid} answer ${k1} --file`));
+  assert.deepEqual(control.autoDecide(sid).filter((x) => x.key === key), [], 'not decided while the user asks about it');
+  assert.equal(jobs.job(j3).status, 'waiting');
+  jobs.recordAnswer(k1, 'Dropping it **loses the fix** for line eight.'); jobs.finish(k1, 'done', { summary: 'loses the fix' });
+  const dq = control.list(sid).find((d) => d.key === key);
+  assert.deepEqual(dq.asks.map((x) => [x.job, x.question, x.answer]), [[k1, 'What does dropping #114 cost?', 'Dropping it **loses the fix** for line eight.']]);
+  const { job: k2 } = control.askAbout(sid, key, 'And keeping it?');
+  assert.match(jobs.workerPrompt(jobs.job(k2)), /Q: What does dropping #114 cost\?[^]*loses the fix/, 'the follow-up sees the earlier answer');
+  assert.throws(() => jobs.recordAnswer(j3, 'x'), /not a question about a decision/);
+  jobs.cancel(k2); jobs.cancel(j3);
+
   const { laneReport } = await import('../scripts/lib/report.mjs');
   assert.match(laneReport(sid, B), /## Decided by autopilot[^]*without it[^]*no pick\/drop loop/);
   // Finalize is never decided here.

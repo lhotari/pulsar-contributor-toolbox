@@ -15,10 +15,10 @@ export const ENGINE = ['discover', 'triage', 'start-lane', 'pick-all', 'push-tes
 // parallel, each evaluating its batch itself: a headless claude -p stops background subagents 10 minutes after its last
 // turn, so a worker must not hand the batches to subagents). When the last batch worker finishes, 'triage-import'
 // spot-checks the verdict files and imports them.
-export const CLAUDE = ['resolve', 'verify', 'fix-ci', 'review', 'triage-batch', 'triage-import', 'explain'];
+export const CLAUDE = ['resolve', 'verify', 'fix-ci', 'review', 'triage-batch', 'triage-import', 'explain', 'ask'];
 // Read-only workers that run beside a lane's jobs: they have no branch (args.branch names the lane they read), so they
 // neither wait for the lane's job nor hold it or the autopilot up, and they have their own worker limit.
-export const SIDE = ['triage-batch', 'explain'];
+export const SIDE = ['triage-batch', 'explain', 'ask'];
 export const ACTIVE = ['queued', 'running', 'waiting'];
 
 export function enqueue(sid, branch, type, args = {}) {
@@ -30,8 +30,9 @@ export function enqueue(sid, branch, type, args = {}) {
   const dup = db.get(`SELECT id FROM jobs WHERE session_id = ? AND IFNULL(branch,'') = IFNULL(?,'') AND type = ? AND status IN ('queued','running','waiting')
                       AND IFNULL(json_extract(args, '$.batch'), '') = IFNULL(?, '')
                       AND (type != 'explain' OR (json_extract(args, '$.branch') = ? AND json_extract(args, '$.pr') = ?
-                           AND IFNULL(json_extract(args, '$.question'), '') = IFNULL(?, '')))`,
-  sid, branch, type, args.batch ?? null, args.branch ?? null, args.pr ?? null, args.question ?? null);
+                           AND IFNULL(json_extract(args, '$.question'), '') = IFNULL(?, '')))
+                      AND (type != 'ask' OR (json_extract(args, '$.key') = ? AND IFNULL(json_extract(args, '$.question'), '') = IFNULL(?, '')))`,
+  sid, branch, type, args.batch ?? null, args.branch ?? null, args.pr ?? null, args.question ?? null, args.key ?? null, args.question ?? null);
   if (dup) return dup.id;
   const r = db.run('INSERT INTO jobs (session_id, branch, type, runner, args, created_at) VALUES (?,?,?,?,?,?)',
     sid, branch, type, runner, db.S(args), db.now());
@@ -48,6 +49,15 @@ export function job(id) {
 
 export function activeJob(sid, branch) {
   return db.get(`SELECT * FROM jobs WHERE session_id = ? AND IFNULL(branch,'') = IFNULL(?,'') AND status IN ('queued','running','waiting') ORDER BY id LIMIT 1`, sid, branch);
+}
+
+/** Record the answer of an ask job (a question about a decision), kept with the job. */
+export function recordAnswer(id, text) {
+  const j = job(id);
+  if (j.type !== 'ask') throw new Error(`job ${id} is not a question about a decision`);
+  if (!String(text || '').trim()) throw new Error('the answer is empty');
+  db.run('UPDATE jobs SET args = ? WHERE id = ?', db.S({ ...j.args, answer: String(text), answeredAt: db.now() }), id);
+  db.event(j.session_id, `Answered "${String(j.args.question).slice(0, 120)}"`, { branch: j.args.branch || null, job: id });
 }
 
 export function finish(id, status, result) {
@@ -123,6 +133,7 @@ When another branch already has an analysis for the PR, reuse what still holds (
 
 Judge each pick on its own; keep it short and concrete. When every listed pick is recorded, finish with job done ${j.id} --summary "<counts, the concerns and any breaking changes>".`,
     explain: explainPrompt(j),
+    ask: askPrompt(j),
     'triage-batch': `Evaluate one triage batch yourself, in this session: read ${j.args.brief} and follow it exactly. Your batch file is ${j.args.file}; write the result to ${j.args.out}. Put helper scripts in ${j.args.dir}, never in the repo worktree or /tmp. Do not hand the work to subagents (the Agent tool): this headless session stops background subagents 10 minutes after its last turn, and the engine already runs the other batches in parallel. When the result file is written and is valid JSON in the brief's format, finish with job done ${j.id} --summary "<counts of pick/maybe/skip/already>".`,
     'triage-import': `Import the triage verdicts of round ${j.args.round}: ${(j.args.files || []).join(' ')}.${(j.args.missing || []).length ? ` These batches wrote no verdicts (their worker failed): ${j.args.missing.join(', ')}; say so in the summary, their PRs stay untriaged.` : ''} First spot-check, as the pulsar-backport-plan skill's "Triage" section step 3 says: for every pick with medium+ risk, every skip whose reason is "depends on an absent PR", and every high-severity item, verify the load-bearing claim yourself in the session's repo (job show: session.repo), read-only and without checkout: git log <remote>/<branch> --grep='(#X)', git show <remote>/<branch>:<path>. Fix the JSON where it is wrong and say so in the PR's note. Do it yourself, without subagents. Then run node ${BPT} plan import ${j.session_id} <the files> and finish with job done ${j.id} --summary "<imported counts, the corrections you made>".`,
   }[j.type] || '';
@@ -137,6 +148,41 @@ function sessionInstructions(j) {
     : `Besides the PRs the plan found, the user listed these master PRs to backport: ${prs}.`;
   const t = cfg.instructions ? `The user's instructions for this session (they apply to every job; a job's own instructions below take precedence where they differ):\n${cfg.instructions}` : '';
   return list || t ? `\n\n${[list, t].filter(Boolean).join('\n')}` : '';
+}
+
+/**
+ * A question about a decision the user is about to make (Decisions needed). Read only: the worker gathers the
+ * evidence, answers, and says what each option would do; it decides nothing. Earlier questions and answers about
+ * the same decision come with it, so a follow-up question reads as a conversation.
+ */
+function askPrompt(j) {
+  if (j.type !== 'ask') return '';
+  const s = j.session_id; const { key, question, branch, pr, decision: d = {} } = j.args;
+  const before = db.all(`SELECT id, args FROM jobs WHERE session_id = ? AND type = 'ask' AND id < ? AND json_extract(args, '$.key') = ? ORDER BY id`, s, j.id, key)
+    .map((x) => db.J(x.args, {})).filter((a) => a.answer);
+  const related = pr && branch ? db.all(`SELECT id, type, status, result FROM jobs WHERE session_id = ? AND type != 'ask' AND (branch = ? OR json_extract(args, '$.branch') = ?)
+     AND (json_extract(args, '$.pr') = ? OR EXISTS (SELECT 1 FROM json_each(jobs.args, '$.prs') WHERE value = ?)) ORDER BY id`, s, branch, branch, pr, pr)
+    .map((x) => `${x.id} (${x.type}, ${x.status}${db.J(x.result)?.summary ? `: ${String(db.J(x.result).summary).slice(0, 160)}` : ''})`) : [];
+  if (d.job && !related.some((x) => x.startsWith(`${d.job} `))) related.push(`${d.job} (the job that asks)`);
+  const lane = branch ? db.lane(s, branch) : null;
+  const out = path.join(sessionDir(s), 'ask', `${String(key).replace(/[^\w.-]+/g, '_')}-${j.id}.md`);
+  const opts = (d.options || []).map((o) => `- ${o.label}${o.recommended ? ' (recommended)' : ''}${o.input ? ` [asks for: ${o.input}]` : ''}${o.confirm ? ` [confirms: ${o.confirm}]` : ''}`).join('\n');
+  return `The user is deciding something in this backport and asks you about it first. Answer; do not decide. This is read only: do not change any file in the repository or a lane worktree, do not commit, do not run git commands that change state (no checkout, stash, reset, cherry-pick), do not run builds that write into a worktree, do not run bpt commands that change anything (decisions apply, lane, pick review/analysis/explain, job ask). Do not hand the work to subagents.
+
+The decision (${key}${branch ? `, ${branch}` : ''}${pr ? `, #${pr}` : ''}): ${d.title || ''}
+${d.text ? `\n${d.text}\n` : ''}${d.recommendation ? `\nThe worker recommends: ${d.recommendation}\n` : ''}
+The options:
+${opts || '(none recorded)'}
+${before.length ? `\nEarlier questions about this decision, with the answers given:\n${before.map((a) => `\n> Q: ${String(a.question).replace(/\n/g, '\n> ')}\n\n${a.answer}`).join('\n')}\n` : ''}
+The question:
+
+> ${String(question).replace(/\n/g, '\n> ')}
+
+Gather only the evidence the question needs:
+- node ${BPT} decisions ${s}: the decision as it is now (it may have changed since the question was asked).${branch ? `\n- node ${BPT} lane show ${s} ${branch}: every pick of the lane with its status and details.` : ''}${pr && branch ? `\n- node ${BPT} pick diff ${s} ${branch} ${pr} and node ${BPT} pick compare ${s} ${branch} ${pr} (for a committed pick): the plan's assessment, conflicts, the build and intent check, the backport's hunks next to master's.\n- gh pr view ${pr} -R apache/pulsar --comments (read only).` : ''}
+- The logs of the jobs that worked on it (node ${BPT} job log <id>): ${related.join('; ') || 'none'}.${lane?.worktree ? `\n- The lane worktree ${lane.worktree} (read only: git status, git diff, git log, git show), and the session repo ${db.session(s).config.repo} for master (git log, git show, git blame).` : ''}
+
+Write the answer in Markdown to ${out} (create the directory), for the maintainer who decides: the answer first, in a few sentences; then the evidence (quote the key lines, name commits and PRs as #12345, say what you checked and how); then, when it helps the decision, what each option would lead to and which one you would choose and why. When something cannot be determined, say what is missing instead of guessing. Then run node ${BPT} decisions ${s} answer ${j.id} --file ${out} and finish with job done ${j.id} --summary "<the answer in one sentence>". Do not use job ask: the user reads your answer and decides.`;
 }
 
 function explainPrompt(j) {

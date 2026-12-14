@@ -71,6 +71,8 @@ const HELP = `bpt — apache/pulsar backport sessions (state: ${db.DB_PATH})
   decisions <id>                                    what the backport waits for, with the options
   decisions <id> apply <key> <option> [--text T]    choose an option (the UI does the same)
   decisions <id> recommended                        choose the recommended option wherever it needs no input
+  decisions <id> ask <key> --question Q             ask a read-only Claude worker about a decision before making it
+  decisions <id> answer <job> (--file F | --text T)  (the ask worker) record the answer
   abort <id> [--reason T]                           reset every lane not yet pushed, delete test branches, back to planning
   lane phase <id> <branch> <phase>  |  lane finalize <id> <branch> [--allow-rebase]
   session reopen <id> --reason T                    make a finished (read-only) session editable again (autopilot off)
@@ -362,6 +364,11 @@ async function main() {
       const sid = need(sub, 'session id');
       if (pos[0] === 'recommended') return out(control.applyRecommended(sid));
       if (pos[0] === 'apply') return out(control.apply(sid, need(pos[1], 'decision key'), need(pos[2], 'option'), typeof opt.text === 'string' ? opt.text : undefined));
+      if (pos[0] === 'ask') return out(control.askAbout(sid, need(pos[1], 'decision key'), need(typeof opt.question === 'string' ? opt.question : null, '--question')));
+      if (pos[0] === 'answer') {
+        const text = typeof opt.file === 'string' ? fs.readFileSync(opt.file, 'utf8') : typeof opt.text === 'string' ? opt.text : null;
+        jobs.recordAnswer(Number(need(pos[1], 'job id')), need(text, '--file or --text')); return out('ok');
+      }
       return out(control.list(sid));
     }
     case 'abort': {
