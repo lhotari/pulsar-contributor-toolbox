@@ -1,5 +1,5 @@
 // GitHub access through the gh CLI. Everything that writes to GitHub goes through this file.
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFile } from 'node:child_process';
 
 export const REPO = process.env.BPT_REPO_SLUG || 'apache/pulsar';
 
@@ -133,4 +133,19 @@ export function dispatch(workflow, ref, repo = REPO) {
 
 export function rerunFailed(runId, repo = REPO) {
   gh(['run', 'rerun', String(runId), '-R', repo, '--failed']);
+}
+
+/**
+ * The jobs of a workflow run's latest attempt (read only), without blocking the server: [{name, status, conclusion,
+ * startedAt, completedAt, url}].
+ */
+export function runJobs(runId, repo = REPO) {
+  return new Promise((resolve, reject) => {
+    execFile('gh', ['api', '--paginate', `repos/${repo}/actions/runs/${runId}/jobs?filter=latest&per_page=100`,
+      '--jq', '.jobs[] | {name, status, conclusion, startedAt: .started_at, completedAt: .completed_at, url: .html_url}'],
+    { encoding: 'utf8', maxBuffer: 1 << 26, timeout: 60_000 }, (err, stdout, stderr) => {
+      if (err) { reject(new Error(`gh api runs/${runId}/jobs failed: ${(stderr || err.message).trim().slice(0, 500)}`)); return; }
+      resolve(stdout.split('\n').filter(Boolean).map((l) => JSON.parse(l)));
+    });
+  });
 }

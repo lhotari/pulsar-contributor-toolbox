@@ -231,3 +231,12 @@ html.fgBusy, html.fgBusy * { cursor: progress !important; }
 .askDecision { margin-top: 8px; }
 .askDecision .askBox { display: flex; }
 .askDecision .askBox input.ask { flex: 1; width: auto; min-width: 240px; }
+
+.ciRun { border-top: 1px solid var(--line); padding: 10px 0; }
+.ciRunHead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.ciJobs { width: 100%; }
+.ciJobs td { padding: 3px 6px; vertical-align: top; }
+.ciJobs td:first-child { width: 1%; white-space: nowrap; }
+.ciJobs td:last-child { white-space: nowrap; text-align: right; }
+#ciBody { max-height: 70vh; overflow: auto; }
+.ciRun .bad { color: var(--bad); }

@@ -232,7 +232,9 @@ export function pending(sid) {
     if (!idle) continue;
     const lastJob = db.get(`SELECT id, type, runner, status, result FROM jobs WHERE session_id = ? AND branch = ? ORDER BY id DESC LIMIT 1`, sid, b);
     const lr = db.J(lastJob?.result, {});
-    if (lastJob?.status === 'failed' && !lr.ack && !['resolve'].includes(lastJob.type)) {
+    // A finalize that a changed reused pick refused: retrying cannot help; the reused decision below is the way on.
+    const reuseRefused = lastJob?.type === 'finalize' && /^not yet: .* changed on /.test(String(lr.error || '')) && lane.staleReused(sid, b).length;
+    if (lastJob?.status === 'failed' && !lr.ack && !['resolve'].includes(lastJob.type) && !reuseRefused) {
       add({ key: `failed:${b}:${lastJob.id}`, kind: 'failed', branch: b, title: `${lastJob.type} failed on ${b}`, text: String(lr.error || '').slice(0, 600),
         options: [
           { id: 'retry', label: 'Retry', recommended: true, run: () => { const j = jobs.job(lastJob.id); return enqueue(sid, b, j.type, { ...j.args, reply: undefined }); } },
@@ -263,6 +265,20 @@ export function pending(sid) {
         options: [
           { id: 'finalize', label: `Finalize: fast-forward ${b}`, recommended: true, confirm: `Fast-forward the local ${b} to the tested commits, push it to apache/pulsar (fast-forward only) and dispatch CI?`, run: () => enqueue(sid, b, 'finalize', { allowRebase: false }) },
           l.ci.rebase ? { id: 'rebased', label: 'Push rebased (untested)', cls: 'danger', confirm: `${b} moved since testing. Push the rebased batch without testing that combination?`, run: () => enqueue(sid, b, 'finalize', { allowRebase: true }) } : null,
+        ] });
+    }
+    const stale = l.reuse_from && ['ready', 'ci-green', 'testing', 'ci-failed', 'verified'].includes(l.phase) ? lane.staleReused(sid, b) : [];
+    if (stale.length) {
+      const prs = stale.map((x) => `#${x.pr}`).join(', ');
+      add({ key: `reused:${b}:${stale.map((x) => `${x.pr}@${x.now.slice(0, 10)}`).join(',')}`, kind: 'reused', branch: b,
+        title: `${stale.length} reused pick(s) changed on ${l.reuse_from}`,
+        text: `${prs} changed on ${l.reuse_from} (an amended pick, a squashed fix) after ${b} reused ${stale.length > 1 ? 'them' : 'it'}. ${b} keeps its own versions, which its own build checks and CI tested; Finalize waits until you keep them or reset ${b}.`,
+        options: [
+          { id: 'keep', label: `Keep ${b}'s versions and continue`, recommended: true, input: 'Reason (optional)', optional: true,
+            confirm: `Keep ${b}'s versions of ${prs}? The changes made to them on ${l.reuse_from} are not carried over.`,
+            run: (text) => { const r = lane.acceptReused(sid, b, { reason: text }); if (/^finalize failed: not yet/.test(l.attention || '')) db.updateLane(sid, b, { attention: null }); return r; } },
+          { id: 'reset', label: `Reset ${b}`, cls: 'danger', confirm: `Reset ${b}? Its worktree and picks are discarded and it starts again from ${l.reuse_from}'s current commits.`,
+            run: () => { lane.resetLane(sid, b, `reset: reused picks changed on ${l.reuse_from}`); return {}; } },
         ] });
     }
     if (l.phase === 'needs-attention' && l.attention && !list.some((p) => ['conflict', 'needs-fix', 'blocked'].includes(p.status))) {
@@ -359,7 +375,7 @@ export function autoDecide(sid) {
   for (const d0 of pending(sid)) {
     // An earlier choice may have settled this one already (a rebuilt lane, an answered question).
     const d = pending(sid).find((x) => x.key === d0.key);
-    if (!d || d.kind === 'ready') continue;
+    if (!d || d.kind === 'ready' || d.kind === 'reused') continue;
     // One decision per lane per tick, and none while the lane works: a second one could supersede the job the first
     // started (a rebuild cancels queued jobs). The next tick sees the lane as that work left it.
     if (touched.has(d.branch || '') || busy(d.branch)) continue;

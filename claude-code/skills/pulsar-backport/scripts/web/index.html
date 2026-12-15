@@ -85,6 +85,14 @@
   <form id="replyForm" hidden><textarea name="text" rows="3" placeholder="Answer the worker's question; its Claude Code session resumes with this text"></textarea><button class="primary">Send reply</button></form>
 </dialog>
 
+<dialog id="ciDialog" class="wide">
+  <div class="logHead"><h2 id="ciTitle"></h2><span class="grow"></span>
+    <label class="toggle small"><input type="checkbox" id="ciDone"> show finished jobs</label>
+    <button id="ciRefresh" class="ghost">Refresh</button><button id="ciClose" class="ghost">Close</button></div>
+  <div id="ciMeta" class="small muted"></div>
+  <div id="ciBody"></div>
+</dialog>
+
 <dialog id="cmpDialog" class="full">
   <div class="logHead"><h2 id="cmpTitle"></h2><span class="grow"></span><label class="toggle small" title="Hunks that are the same change as master's: identical, only the surrounding lines differ, slog → slf4j logging, or import changes in tests"><input type="checkbox" id="cmpSame"> show unchanged hunks</label><button id="cmpClose" class="ghost">Close</button></div>
   <div id="cmpMeta" class="small muted"></div>

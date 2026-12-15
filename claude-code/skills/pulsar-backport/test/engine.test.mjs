@@ -227,7 +227,8 @@ test('branch-4.0 lane reuses the squashed branch-4.2 commits', () => {
   assert.match(sh(lane.worktreeDir(SID, 'branch-4.0'), 'show', 'HEAD~2:mod/src/main/java/Foo.java'), /adapted/);
 });
 
-test('a reusing lane starts at the source lane\'s test CI but is not pushed before the source passed it; autoFinalize', () => {
+test('a reusing lane starts at the source lane\'s test CI but is not pushed before the source passed it; autoFinalize', async () => {
+  const control = await import('../scripts/lib/control.mjs');
   assert.ok(lane.reusable({}, 'testing'), 'by default branch-4.0 starts while branch-4.2 runs test CI');
   assert.ok(!lane.reusable({}, 'verified'));
   assert.ok(!lane.reusable({ reuseAfter: 'ready' }, 'testing'));
@@ -241,6 +242,28 @@ test('a reusing lane starts at the source lane\'s test CI but is not pushed befo
   // A CI fix squashed into #101 on branch-4.2 after branch-4.0 reused it: branch-4.0 has the old version.
   db.run(`UPDATE picks SET picked_sha = ? WHERE session_id = ? AND branch = 'branch-4.2' AND pr = 101`, 'f'.repeat(40), SID);
   assert.match(lane.reuseHold(SID, 'branch-4.0'), /#101 changed on branch-4.2/);
+  // Rewritten without a change to the pick's patch (an earlier pick amended, a rebuild): not a change.
+  const wt42 = lane.worktreeDir(SID, 'branch-4.2');
+  const moved = sh(wt42, 'commit-tree', `${p42.picked_sha}^{tree}`, '-p', `${p42.picked_sha}^`, '-m', 'same patch, new sha');
+  db.run(`UPDATE picks SET picked_sha = ? WHERE session_id = ? AND branch = 'branch-4.2' AND pr = 101`, moved, SID);
+  assert.equal(lane.reuseHold(SID, 'branch-4.0'), null, 'compared by patch, not sha');
+  // branch-4.0 rebuilt: its replayed pick remembers the branch-4.2 commit it came from.
+  const p40 = lane.lanePicks(SID, 'branch-4.0').find((p) => p.pr === 101);
+  assert.equal(p40.detail.reusedFrom, p42.picked_sha);
+  db.run(`UPDATE picks SET source_sha = picked_sha, detail = json_set(detail, '$.replay', json('true')) WHERE session_id = ? AND branch = 'branch-4.0' AND pr = 101`, SID);
+  assert.equal(lane.reuseHold(SID, 'branch-4.0'), null, 'a replayed pick is not stale');
+  // A real change on branch-4.2 (another patch): Finalize waits, and the user can keep branch-4.0's version.
+  const other = sh(wt42, 'commit-tree', `${p42.picked_sha}^^{tree}`, '-p', `${p42.picked_sha}`, '-m', 'a different patch');
+  db.run(`UPDATE picks SET picked_sha = ? WHERE session_id = ? AND branch = 'branch-4.2' AND pr = 101`, other, SID);
+  assert.match(lane.reuseHold(SID, 'branch-4.0'), /#101 changed on branch-4.2/);
+  const keep = control.pending(SID).find((d) => d.kind === 'reused' && d.branch === 'branch-4.0');
+  assert.ok(keep, 'a decision offers keeping branch-4.0\'s versions');
+  assert.ok(!control.pending(SID).some((d) => d.key === 'ready:branch-4.0'), 'no Finalize while held');
+  plan.saveConfig(SID, { autoDecide: true });
+  assert.ok(!control.autoDecide(SID).some((x) => x.key === keep.key), 'autopilot leaves it to the user');
+  plan.saveConfig(SID, { autoDecide: false });
+  assert.deepEqual(control.apply(SID, keep.key, 'keep', 'tested on branch-4.0').accepted, [101]);
+  assert.equal(lane.reuseHold(SID, 'branch-4.0'), null);
   db.run(`UPDATE picks SET picked_sha = ? WHERE session_id = ? AND branch = 'branch-4.2' AND pr = 101`, p42.picked_sha, SID);
   assert.equal(lane.reuseHold(SID, 'branch-4.0'), null);
   assert.ok(autopilot.advance(SID).some((x) => x.branch === 'branch-4.0' && x.note === 'ready to finalize (user action)'));

@@ -200,6 +200,7 @@ export function serve({ port = null, open = false } = {}) {
         if (what === 'lanes' && parts[3] && parts[4] === 'picks' && parts[5] && parts[6] === 'diff' && m === 'GET') return send(200, review.pickDiffs(sid, parts[3], Number(parts[5])));
         if (what === 'lanes' && parts[3] && parts[4] === 'picks' && parts[5] && parts[6] === 'compare' && m === 'GET') return send(200, review.comparePickHunks(sid, parts[3], Number(parts[5]), { identical: url.searchParams.get('identical') === '1' }));
         if (what === 'lanes' && parts[3] && parts[4] === 'compare' && m === 'GET') return send(200, { branch: parts[3], picks: review.compareLane(sid, parts[3], { identical: url.searchParams.get('identical') === '1' }) });
+        if (what === 'lanes' && parts[3] && parts[4] === 'ci' && m === 'GET') return send(200, await lane.ciDetail(sid, parts[3], url.searchParams.get('kind') || undefined));
         if (what === 'lanes' && parts[3] && parts[4] === 'report' && m === 'GET') return send(200, { markdown: report.laneReport(sid, parts[3]) });
         if (what === 'lanes' && parts[3] && m === 'GET') return send(200, { ...db.lane(sid, parts[3]), picks: lane.lanePicks(sid, parts[3]) });
         if (what === 'decision' && m === 'POST') {

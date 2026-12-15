@@ -54,18 +54,44 @@ const attention = (sid, branch, text, level = 'attention') => {
 };
 
 /**
+ * The picks of a reusing lane whose source-lane commit changed after this lane reused it, as [{pr, pick, now}].
+ * Compared by patch (patch-id), so a rewrite that only moved a commit (an earlier pick amended, a rebuild) does not
+ * count. A pick replayed by a rebuild of this lane remembers the source commit it came from (detail.reusedFrom);
+ * without that, its own commit is compared. A change the user accepted (detail.reuseAccepted) does not count either.
+ */
+export function staleReused(sid, branch) {
+  const l = db.lane(sid, branch);
+  if (!l.reuse_from) return [];
+  const cur = new Map(picks(sid, l.reuse_from).filter((p) => p.status === 'picked').map((p) => [p.pr, p.picked_sha]));
+  const from = (p) => p.detail.reusedFrom || (p.detail.replay ? null : p.source_sha);
+  const cand = picks(sid, branch).filter((p) => p.detail.reused && p.status === 'picked' && cur.has(p.pr)
+    && cur.get(p.pr) !== from(p) && p.detail.reuseAccepted !== cur.get(p.pr));
+  if (!cand.length) return [];
+  const pid = g.patchIdsOf(db.session(sid).config.repo, cand.flatMap((p) => [cur.get(p.pr), from(p), p.picked_sha]));
+  return cand.filter((p) => { const now = pid.get(cur.get(p.pr)); return !now || (now !== pid.get(from(p)) && now !== pid.get(p.picked_sha)); })
+    .map((p) => ({ pr: p.pr, pick: p, now: cur.get(p.pr) }));
+}
+
+/** Keep this lane's versions of picks that changed on the source lane after it reused them (the user's call). */
+export function acceptReused(sid, branch, { reason } = {}) {
+  const stale = staleReused(sid, branch);
+  for (const s of stale) setPick(sid, branch, s.pr, { detail: { ...s.pick.detail, reuseAccepted: s.now, reuseAcceptedReason: reason || undefined } });
+  const l = db.lane(sid, branch);
+  if (stale.length) db.event(sid, `kept ${branch}'s versions of ${stale.map((s) => `#${s.pr}`).join(', ')} although they changed on ${l.reuse_from}${reason ? `: ${reason}` : ''}`, { branch });
+  return { accepted: stale.map((s) => s.pr) };
+}
+
+/**
  * Why a reusing lane may not be pushed to its release branch yet, or null. Its source lane must have passed test CI
- * (ready or later), and every commit it reused must still be the source lane's commit for that PR: a source pick
- * rewritten later (a CI fix squashed into it) means this lane carries the old version.
+ * (ready or later), and every commit it reused must still be the source lane's version of that PR (see staleReused).
  */
 export function reuseHold(sid, branch) {
   const l = db.lane(sid, branch);
   if (!l.reuse_from) return null;
   const src = db.lane(sid, l.reuse_from);
   if (!['ready', 'final-ci', 'final-ci-failed', 'done'].includes(src.phase)) return `${l.reuse_from} has not passed test CI yet (phase ${src.phase})`;
-  const cur = new Map(picks(sid, l.reuse_from).filter((p) => p.status === 'picked').map((p) => [p.pr, p.picked_sha]));
-  const stale = picks(sid, branch).filter((p) => p.detail.reused && p.status === 'picked' && cur.has(p.pr) && cur.get(p.pr) !== p.source_sha).map((p) => `#${p.pr}`);
-  return stale.length ? `${stale.join(', ')} changed on ${l.reuse_from} after ${branch} reused ${stale.length > 1 ? 'them' : 'it'}; reset ${branch} (or fix it there) first` : null;
+  const stale = staleReused(sid, branch).map((s) => `#${s.pr}`);
+  return stale.length ? `${stale.join(', ')} changed on ${l.reuse_from} after ${branch} reused ${stale.length > 1 ? 'them' : 'it'}; reset ${branch}, fix it there, or keep ${branch}'s versions (Decisions needed)` : null;
 }
 
 /** Create the lane worktree and its pick list. */
@@ -109,7 +135,7 @@ export function syncPicks(sid, branch) {
     if (have.has(w.pr)) continue;
     const src = reuse.get(w.pr);
     db.run(`INSERT INTO picks (session_id, branch, pr, seq, source_sha, status, detail, updated_at) VALUES (?,?,?,?,?,?,?,?)`,
-      sid, branch, w.pr, w.master_order, src || w.sha, 'pending', db.S({ reused: !!src, master: w.sha }), db.now());
+      sid, branch, w.pr, w.master_order, src || w.sha, 'pending', db.S({ reused: !!src, master: w.sha, reusedFrom: src || undefined }), db.now());
     added++;
   }
   const wanted = new Set(want.map((w) => w.pr));
@@ -434,7 +460,7 @@ export function rewind(sid, branch, { drop = [], before = null, reason = '' } = 
     for (const { pick: p, shas } of groups) {
       if (dropSet.has(p.pr)) continue;
       const { check, conflicts, conflictDeps, error, unmet, startHead, ...keep } = p.detail;
-      setPick(sid, branch, p.pr, { status: 'pending', picked_sha: null, source_sha: shas[0], detail: { ...keep, replay: true, extras: shas.slice(1) } });
+      setPick(sid, branch, p.pr, { status: 'pending', picked_sha: null, source_sha: shas[0], detail: { ...keep, replay: true, extras: shas.slice(1), reusedFrom: keep.reusedFrom || (keep.reused && !keep.replay ? p.source_sha : undefined) } });
       replayed.push(p.pr);
     }
   }
@@ -897,6 +923,25 @@ const MIN = 60_000;
 export function trackedRuns(sid, branch, kind, sha) {
   return Object.fromEntries(db.all('SELECT workflow, run_id FROM ci_runs WHERE session_id = ? AND branch = ? AND kind = ? AND sha = ?', sid, branch, kind, sha)
     .map((r) => [r.workflow, r.run_id]));
+}
+
+/**
+ * A lane's CI in detail, for the UI: every tracked workflow run of the commit with its jobs (fetched from GitHub now),
+ * and the dispatched workflows that have no run yet. kind: 'test' or 'final' (default: the one the lane is in).
+ */
+export async function ciDetail(sid, branch, kind) {
+  const l = db.lane(sid, branch);
+  kind = kind || (['final-ci', 'final-ci-failed', 'done'].includes(l.phase) && l.ci.final ? 'final' : 'test');
+  const c = l.ci[kind] || {};
+  if (!c.sha) return { kind, state: 'none', runs: [], missing: [] };
+  const rows = db.all('SELECT workflow, run_id, url, status, conclusion, attempt FROM ci_runs WHERE session_id = ? AND branch = ? AND kind = ? AND sha = ? ORDER BY workflow', sid, branch, kind, c.sha);
+  const runs = await Promise.all(rows.map(async (r) => {
+    const run = { workflow: r.workflow, runId: r.run_id, url: r.url, status: r.status, conclusion: r.conclusion, attempt: r.attempt };
+    try { run.jobs = await gh.runJobs(r.run_id); } catch (e) { run.error = e.message; }
+    return run;
+  }));
+  return { kind, sha: c.sha, ref: kind === 'final' ? branch : c.branch || l.test_branch, state: c.state, url: c.url, polledAt: c.polledAt,
+    pushedAt: c.pushedAt, missing: Math.max(0, (c.dispatched || []).length - rows.length), dispatched: c.dispatched || [], runs };
 }
 
 /** Record the runs a poll saw: a new workflow is tracked from now on, a tracked one gets its latest status. */

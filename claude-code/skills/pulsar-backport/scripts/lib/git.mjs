@@ -94,6 +94,19 @@ export function patchIds(cwd, range, { firstParent = false } = {}) {
   return map;
 }
 
+const PID = new Map();
+/** sha → stable patch-id of the lines those commits change (-U0: context lines, which differ between branches and move when a nearby pick is amended, do not count; cached). Unknown objects are left out. */
+export function patchIdsOf(cwd, shas) {
+  const want = [...new Set(shas.filter(Boolean))].filter((x) => !PID.has(x));
+  const ok = want.filter((x) => spawnSync(GIT, ['cat-file', '-e', `${x}^{commit}`], { cwd }).status === 0);
+  if (ok.length) {
+    const r = spawnSync(GIT, ['show', '-p', '-U0', '--no-color', '--format=commit %H', ...ok], { cwd, maxBuffer: 1 << 30 });
+    const p = spawnSync(GIT, ['patch-id', '--stable'], { cwd, input: r.stdout, maxBuffer: 1 << 28, encoding: 'utf8' });
+    for (const line of (p.stdout || '').split('\n')) { const [pid, sha] = line.split(' '); if (pid && sha) PID.set(sha, pid); }
+  }
+  return new Map(shas.filter((x) => PID.has(x)).map((x) => [x, PID.get(x)]));
+}
+
 /** Title without [type][component][branch-x] prefixes, PR number and punctuation noise. */
 export function normalizeTitle(t) {
   return (t || '').replace(PR_RE, '').replace(/\[[^\]]*\]/g, ' ').toLowerCase().replace(/[`'".,:;()]/g, ' ').replace(/\s+/g, ' ').trim();

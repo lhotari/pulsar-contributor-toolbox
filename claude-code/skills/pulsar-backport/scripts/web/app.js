@@ -288,7 +288,8 @@ function laneButtons(l, sum) {
 
 function laneCard(l, sum) {
   const p = l.picks; const ci = l.ci || {};
-  const ciLine = (kind) => { const c = ci[kind]; if (!c) return null; return h('span', {}, `${kind === 'final' ? 'final' : 'test'} CI `, chip(c.state, c.state), c.failed?.length ? ` ${c.failed.length} failed` : '', c.reruns ? ` · ${c.reruns} rerun(s)` : ''); };
+  const ciLine = (kind) => { const c = ci[kind]; if (!c) return null; return h('span', {}, `${kind === 'final' ? 'final' : 'test'} CI `, chip(c.state, c.state), c.failed?.length ? ` ${c.failed.length} failed` : '', c.reruns ? ` · ${c.reruns} rerun(s)` : '',
+    ' ', h('a', { href: '#', class: 'small', title: 'The workflow runs and their jobs: which are queued, running, failed or done', onclick: (e) => { e.preventDefault(); openCi(l.branch, kind); } }, c.state === 'pending' ? 'which jobs are pending?' : 'jobs')); };
   return h('div', { class: 'lane' },
     h('div', { class: 'laneHead' }, h('b', {}, l.branch), l.release ? chip(l.release, '') : null, l.reuse_from ? h('span', { class: 'small muted' }, `reuses ${l.reuse_from}`) : null,
       h('span', { class: 'grow' }), (sum.needed || []).some((d) => d.branch === l.branch) ? chip(`${sum.needed.filter((d) => d.branch === l.branch).length} decision(s) needed`, 'blocked') : null,
@@ -1106,6 +1107,52 @@ function guardDialog(id, onClose) {
 }
 $('#laneCmpClose').onclick = guardDialog('laneCmpDialog', () => { S.laneCmp = null; });
 $('#cmpClose').onclick = guardDialog('cmpDialog', () => { S.cmp = null; });
+
+// ---------- CI jobs of a lane ----------
+const JOB_ORDER = { in_progress: 0, queued: 1, waiting: 1, requested: 1, pending: 1 };
+const dur = (a, b) => { if (!a) return ''; const m = Math.max(0, Math.round(((b ? new Date(b) : new Date()) - new Date(a)) / 60000)); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`; };
+const jobState = (j) => (j.status === 'completed' ? (j.conclusion || 'completed') : j.status);
+const jobCls = (st) => ({ in_progress: 'running', queued: 'queued', waiting: 'queued', requested: 'queued', pending: 'queued', success: 'success', skipped: 'skipped', neutral: 'skipped', failure: 'failure', cancelled: 'failed', timed_out: 'failure' }[st] || '');
+async function openCi(branch, kind) {
+  S.ci = { branch, kind, data: null }; $('#ciTitle').textContent = `${kind === 'final' ? 'Final' : 'Test'} CI of ${branch}`;
+  $('#ciBody').replaceChildren(h('div', { class: 'muted small' }, 'Reading the workflow runs from GitHub…')); $('#ciMeta').textContent = '';
+  $('#ciDialog').showModal(); await loadCi();
+}
+async function loadCi() {
+  if (!S.ci || !$('#ciDialog').open) return;
+  const { branch, kind } = S.ci;
+  try { S.ci.data = await api(`sessions/${S.sid}/lanes/${encodeURIComponent(branch)}/ci?kind=${kind}`); S.ci.at = new Date(); renderCi(); } catch (e) { toast(e.message, true); }
+  clearTimeout(loadCi.t); loadCi.t = setTimeout(loadCi, 30000);
+}
+function renderCi() {
+  const d = S.ci?.data; if (!d) return;
+  const showDone = $('#ciDone').checked;
+  $('#ciMeta').replaceChildren(d.sha ? h('span', {}, chip(d.state || 'none', d.state), ` ${d.ref} @ ${short(d.sha)}`, d.pushedAt ? ` · pushed ${when(d.pushedAt)}` : '',
+    d.polledAt ? ` · engine polled ${when(d.polledAt)}` : '', ` · jobs read ${S.ci.at.toLocaleTimeString()} (refreshes every 30 s)`, d.url ? h('span', {}, ' · ', h('a', { href: d.url, target: '_blank' }, 'all runs')) : '') : 'No CI for this lane yet.');
+  const runs = d.runs.map((r) => {
+    const jobs = r.jobs || [];
+    const by = (f) => jobs.filter(f).length;
+    const running = by((j) => j.status === 'in_progress'); const queued = by((j) => j.status !== 'completed' && j.status !== 'in_progress');
+    const failed = by((j) => ['failure', 'timed_out', 'cancelled'].includes(j.conclusion)); const done = by((j) => j.status === 'completed');
+    const shown = jobs.filter((j) => showDone || j.status !== 'completed' || ['failure', 'timed_out', 'cancelled'].includes(j.conclusion))
+      .sort((a, b) => (JOB_ORDER[a.status] ?? 2) - (JOB_ORDER[b.status] ?? 2) || (a.startedAt || '').localeCompare(b.startedAt || ''));
+    const st = r.status === 'completed' ? r.conclusion || 'completed' : r.status || 'unknown';
+    return h('div', { class: 'ciRun' },
+      h('div', { class: 'ciRunHead' }, h('b', {}, h('a', { href: r.url, target: '_blank' }, r.workflow)), chip(st, jobCls(st)), r.attempt > 1 ? h('span', { class: 'small muted' }, `attempt ${r.attempt}`) : null,
+        h('span', { class: 'small muted' }, r.error ? '' : [running ? `${running} running` : '', queued ? `${queued} queued` : '', failed ? `${failed} failed` : '', `${done}/${jobs.length} finished`].filter(Boolean).join(' · '))),
+      r.error ? h('div', { class: 'small bad' }, r.error) : null,
+      shown.length ? h('table', { class: 'ciJobs' }, h('tbody', {}, shown.map((j) => { const js = jobState(j);
+        return h('tr', {}, h('td', {}, chip(js.replace('_', ' '), jobCls(js))), h('td', {}, h('a', { href: j.url, target: '_blank' }, j.name)),
+          h('td', { class: 'small muted' }, j.status === 'in_progress' ? `running ${dur(j.startedAt)}` : j.status === 'completed' ? dur(j.startedAt, j.completedAt) : 'waiting')); })))
+        : !r.error ? h('div', { class: 'small muted' }, jobs.length ? 'All jobs finished.' : 'No jobs yet.') : null);
+  });
+  const missing = d.missing ? h('div', { class: 'small attention' }, `${d.missing} dispatched workflow(s) of ${d.dispatched.join(', ')} have no run yet.`) : null;
+  $('#ciBody').replaceChildren(missing || '', ...runs);
+}
+$('#ciDone').onchange = renderCi;
+$('#ciRefresh').onclick = () => loadCi();
+$('#ciClose').onclick = () => $('#ciDialog').close();
+$('#ciDialog').addEventListener('close', () => { clearTimeout(loadCi.t); S.ci = null; });
 
 // ---------- activity and jobs ----------
 function renderActivity() {
