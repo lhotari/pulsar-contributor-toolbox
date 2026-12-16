@@ -55,4 +55,9 @@ if (args[0] === 'api') {
   }
   fail(`fake-gh: unknown api ${args.join(' ')}`);
 }
+if (args[0] === 'run' && args[1] === 'rerun') {
+  if (st.runBusy) fail(`run ${args[2]} cannot be rerun; it is still in progress`);
+  st.writes.push({ rerun: args[2], failed: args.includes('--failed') });
+  ok('');
+}
 fail(`fake-gh: unknown ${args.join(' ')}`);

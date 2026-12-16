@@ -465,3 +465,80 @@ test('uncommitted changes refuse posting; "commit and push first" commits them, 
   assert.equal(sh(FORK, 'rev-parse', `refs/heads/${r.pushed.branch}`), r.committed.sha);
   assert.ok(r.results[0].url);
 });
+
+test('taking CI to green: a failure goes to the session, the reported fix is pushed, flaky jobs rerun, a decision waits for me', async () => {
+  const ci = await import('../scripts/lib/ci.mjs');
+  const one = db.itemByPr('o/r', 1); const wt = one.worktree;
+  const setChecks = (head, nodes, state) => {
+    const s = gh(); s.prs[1].headRefOid = head; s.prs[1].updatedAt = new Date().toISOString();
+    s.prs[1].commits.nodes[0].commit = { oid: head, committedDate: at(0), statusCheckRollup: { state, contexts: { nodes } } };
+    fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(s));
+  };
+  const run = (name, conclusion, runId, job) => ({ __typename: 'CheckRun', name, status: conclusion ? 'COMPLETED' : 'IN_PROGRESS', conclusion, detailsUrl: `https://github.com/o/r/actions/runs/${runId}/job/${job}` });
+  let head = sh(wt, 'rev-parse', 'HEAD');
+  db.meta(`pushed-${one.id}`, null);
+  setChecks(head, [run('unit', 'FAILURE', 77, 1), run('lint', 'SUCCESS', 77, 2)], 'FAILURE');
+  await desk.syncItem(one.id);
+  const sent = []; const send = async (a) => { sent.push(a.text); return {}; };
+
+  // Start: the failure goes to the session once, as round 1.
+  ci.startWatch(one.id, { autoPush: true, rerunFlaky: true, maxRounds: 3 });
+  let s = await ci.tick(one.id, { send, force: true });
+  assert.equal(s.status, 'fixing'); assert.equal(s.rounds, 1); assert.equal(sent.length, 1);
+  assert.match(sent[0], /round 1 of taking this PR's CI to green/); assert.match(sent[0], /unit https:\/\/github.com\/o\/r\/actions\/runs\/77/);
+  assert.match(sent[0], /ci-report i\d+ --outcome fixed/); assert.match(sent[0], /Don't push/);
+  s = await ci.tick(one.id, { send, force: true });
+  assert.equal(sent.length, 1, 'no second prompt while Claude works on it');
+
+  // Claude commits a fix and reports it: the desk pushes it, and waits for the pushed head's checks.
+  fs.writeFileSync(path.join(wt, 'ci-fix.txt'), 'fix\n'); sh(wt, 'add', 'ci-fix.txt'); sh(wt, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'Fix the unit test');
+  const fix = sh(wt, 'rev-parse', 'HEAD');
+  const r = spawnSync(process.execPath, [path.join(HERE, '../scripts/pdk.mjs'), 'ci-report', `i${one.id}`, '--outcome', 'fixed', '--summary', 'The test expected the old message.'], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /pushes the fix/);
+  s = await ci.tick(one.id, { send });
+  assert.equal(s.status, 'ci');
+  assert.equal(sh(FORK, 'rev-parse', 'refs/heads/feat-one'), fix, 'the fix was pushed to the PR branch');
+  s = await ci.tick(one.id, { send, force: true });
+  assert.equal(sent.length, 1, 'the old head\'s failure (GitHub not caught up) is not a new round');
+
+  // The new head fails in another job; Claude finds it flaky: the desk reruns it (once the run can be rerun).
+  setChecks(fix, [run('unit', 'SUCCESS', 78, 3), run('integration', 'FAILURE', 78, 4)], 'FAILURE');
+  s = await ci.tick(one.id, { send, force: true });
+  assert.equal(s.rounds, 2); assert.equal(sent.length, 2); assert.match(sent[1], /integration/);
+  ci.report(one.id, { outcome: 'flaky', summary: 'Timeout in an unrelated test.' });
+  let g = gh(); g.runBusy = true; fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(g));
+  s = await ci.tick(one.id, { send });
+  assert.equal(s.status, 'rerun', 'a run in progress is retried later');
+  g = gh(); g.runBusy = false; fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(g));
+  s = await ci.tick(one.id, { send });
+  assert.equal(s.status, 'ci'); assert.deepEqual(gh().writes.at(-1), { rerun: '78', failed: true });
+  s = await ci.tick(one.id, { send, force: true });
+  assert.equal(sent.length, 2, 'the same failed jobs are not sent again');
+
+  // The rerun fails again: Claude asks; the watch waits for my answer, which goes to the session.
+  setChecks(fix, [run('unit', 'SUCCESS', 78, 3), run('integration', 'FAILURE', 78, 5)], 'FAILURE');
+  s = await ci.tick(one.id, { send, force: true });
+  assert.equal(s.rounds, 3);
+  ci.report(one.id, { outcome: 'decide', summary: 'The test is wrong about ordering.', options: 'Fix the test|Change the code' });
+  s = await ci.tick(one.id, { send, force: true });
+  assert.equal(s.status, 'decision'); assert.deepEqual(s.question.options.map((o) => o.label), ['Fix the test', 'Change the code']);
+  s = await ci.answer(one.id, { action: 'send', text: 'Fix the test' }, { send });
+  assert.equal(s.status, 'fixing'); assert.match(sent.at(-1), /My decision on the CI question: Fix the test/);
+
+  // Still failing after the last round: the desk asks before going on.
+  ci.report(one.id, { outcome: 'none' });
+  setChecks(fix, [run('unit', 'SUCCESS', 78, 3), run('integration', 'FAILURE', 79, 6)], 'FAILURE');
+  s = await ci.tick(one.id, { send, force: true });
+  assert.equal(s.status, 'decision'); assert.match(s.question.text, /still fails after 3 round/);
+  s = await ci.answer(one.id, { action: 'more' }, { send });
+  s = await ci.tick(one.id, { send, force: true });
+  assert.equal(s.rounds, 4); assert.equal(s.status, 'fixing');
+
+  // Green: the watch ends.
+  ci.report(one.id, { outcome: 'none' });
+  setChecks(fix, [run('unit', 'SUCCESS', 80, 7), run('integration', 'SUCCESS', 80, 8)], 'SUCCESS');
+  s = await ci.tick(one.id, { send, force: true });
+  assert.equal(s.status, 'green'); assert.equal(s.watch, false);
+  assert.equal(work.preset(one.id, 'ci').includes('ci-report'), true, 'the one-off preset asks for the same report');
+  db.meta(`ci-${one.id}`, null);
+});

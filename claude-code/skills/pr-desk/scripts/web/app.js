@@ -184,7 +184,7 @@ async function render() {
 // --- board ---
 const LANE_HELP = {
   answer: 'A reviewer has the last word: an unresolved thread, a review asking for changes, or a comment newer than your last one. Open the PR to read the feedback, draft replies (yourself, or with Claude), make the changes in its worktree, and post.',
-  fix: 'CI fails on the head, or the PR conflicts with its base. "Fix CI" and "Merge base" send a ready prompt to the PR\'s Claude session.',
+  fix: 'CI fails on the head, or the PR conflicts with its base. On Branch & CI, "Investigate CI and fix" sends one round to the PR\'s Claude session; "Take CI to green" keeps polling, fixing small issues and pushing until the checks pass, and asks you when a fix needs a larger decision.',
   local: 'Work in a worktree that has no PR yet. It moves to its lane when a PR of yours appears for its branch.',
   waiting: 'Nothing waits on you: reviews requested, or your answer is the last word.',
   approved: 'Approved and green. Merge on GitHub when the threads are settled.',
@@ -215,6 +215,7 @@ function workChips(x) {
     x.waiting ? chip(`${x.waiting} waiting on reviewer`, '', 'threads where your reply is the last word') : null,
     x.comments ? chip(`${x.comments} comment${x.comments > 1 ? 's' : ''} on local changes`, 'info', 'your comments on the diff not addressed yet') : null,
     x.job ? chip(`Claude ${x.job.status}`, 'running') : null,
+    x.ciDesk ? (x.ciDesk.question ? chip('CI: your decision', 'answer', 'Open Branch & CI') : x.ciDesk.watch ? chip(`CI → green: ${ciStatusText(x.ciDesk)}`, 'running', `round ${x.ciDesk.rounds} of ${x.ciDesk.maxRounds}`) : chip('CI: Claude investigating', 'running')) : null,
     x.worktreeMissing ? chip('worktree missing', 'bad', x.worktree) : x.worktree ? chip('worktree', 'ok', x.worktree) : null,
     x.session === 'open' ? chip('session open', 'open') : x.session === 'resumable' ? chip('session', 'resumable', 'a Claude conversation can be resumed') : null,
     x.hold ? chip(x.holdOnActivity ? 'snoozed until activity' : x.holdUntil ? `snoozed to ${x.holdUntil.slice(0, 10)}` : x.hold, 'waiting') : null,
@@ -557,7 +558,7 @@ async function openSend(x, presetKind, opts = {}) {
   $('#sendCancel').onclick = () => d.close();
   $('#sendGo').onclick = async (e) => {
     if (!ta.value.trim()) return toast('Nothing to send', true);
-    await run((r) => (r?.started ? 'Claude started; the text is typed in once it is ready' : 'Sent to the session'), () => action('send', { id: x.id, text: ta.value, comments: sel.value === 'revisit' ? presetIds() : null, feedback: ['address', 'refresh-replies'].includes(sel.value) ? presetIds() : null }), e.target);
+    await run((r) => (r?.started ? 'Claude started; the text is typed in once it is ready' : 'Sent to the session'), () => action('send', { id: x.id, text: ta.value, comments: sel.value === 'revisit' ? presetIds() : null, feedback: ['address', 'refresh-replies'].includes(sel.value) ? presetIds() : null, ci: sel.value === 'ci' }), e.target);
     storage(key, null); opts.onSent?.(); d.close(); renderItem($('#main'), x.id, { keepScroll: true });
   };
   d.showModal();
@@ -743,14 +744,73 @@ async function renderBranch(body, v) {
               x.state === 'LOCAL' ? h('button', { onclick: () => openSend(x, 'create-pr') }, 'Create PR…') : null),
             st.commits?.length ? [h('h3', {}, `Commits on top of ${st.baseRef}`), h('ul', { class: 'checks mono' }, st.commits.map((c) => h('li', {}, `${c.sha.slice(0, 10)} ${c.subject} `, h('span', { class: 'muted' }, c.when))))] : null])),
       h('div', { class: 'side' },
-        x.number ? h('div', { class: 'panel' }, h('h2', {}, 'CI'),
-          h('div', {}, ciChip(x) || chip('no checks'), ' ', x.mergeable === 'CONFLICTING' ? chip('conflicts with the base', 'CONFLICTING') : null),
-          checks.failing?.length ? [h('ul', { class: 'checks' }, checks.failing.map((c) => h('li', {}, c.url ? ext(c.url, c.name) : c.name))),
-            h('button', { onclick: () => openSend(x, 'ci') }, 'Fix CI in session…')] : h('p', { class: 'small muted' }, `${checks.total || 0} checks${checks.pending ? `, ${checks.pending} pending` : ''}.`),
-          x.url ? h('p', { class: 'small' }, ext(`${x.url}/checks`, 'All checks on GitHub ↗')) : null) : null,
+        x.number ? ciPanel(x, v, checks) : null,
         x.number ? h('div', { class: 'panel' }, h('h2', {}, 'Reviews'),
           x.reviewers.length ? h('ul', { class: 'checks' }, x.reviewers.map((r) => h('li', {}, `${r.login}: `, chip(r.state.toLowerCase().replace('_', ' '), r.state)))) : h('p', { class: 'small muted' }, 'No reviews yet.'),
           x.requested.length ? h('p', { class: 'small' }, `Requested: ${x.requested.join(', ')}`) : null) : null)));
+}
+
+// --- CI: investigate and fix (one round in the session), or take it to green (a watch the desk runs) ---
+const CI_STATUS = {
+  ci: ['watching the checks', 'running'], fixing: ['Claude is on the failures', 'running'], investigating: ['Claude is investigating', 'running'],
+  rerun: ['rerunning the failed jobs', 'running'], decision: ['needs your decision', 'answer'], green: ['green', 'ok'], stopped: ['stopped', ''], idle: ['', ''],
+};
+const ciStatusText = (s) => (s.status === 'push' ? (s.autoPush ? 'pushing the fix' : 'fix committed: push it (Branch)') : CI_STATUS[s.status]?.[0] || s.status);
+const ciStatusChip = (s) => chip(ciStatusText(s), s.status === 'push' && !s.autoPush ? 'answer' : CI_STATUS[s.status]?.[1] || 'running');
+const OUTCOME = { fixed: ['fixed', 'ok'], flaky: ['flaky / unrelated', 'warn'], decide: ['asks you', 'answer'], none: ['nothing to do', ''] };
+
+function ciPanel(x, v, checks) {
+  const main = $('#main'); const s = v.ci || {}; const reload = () => renderItem(main, x.id, { keepScroll: true });
+  const conflict = x.mergeable === 'CONFLICTING';
+  const q = s.question;
+  const answerBox = q ? (() => {
+    const ta = h('textarea', { rows: 3, placeholder: 'Or tell Claude what to do (typed into its session)' });
+    const answer = (args, btn) => run('Answered', () => action('ci-answer', { id: x.id, ...args }), btn).then(reload);
+    return h('div', { class: 'ciQuestion' },
+      h('div', { class: 'small' }, h('b', {}, q.by === 'claude' ? 'Claude asks' : 'The desk asks'), ' ', h('span', { class: 'muted' }, ago(q.at))),
+      md(q.text),
+      h('div', { class: 'toolbar' }, (q.options || []).map((o) => h('button', { class: o.action === 'stop' ? 'ghost' : '', title: o.action === 'send' ? 'Send this choice to the Claude session' : null,
+        onclick: (e) => answer(o.action === 'send' ? { answer: 'send', text: o.label } : { answer: o.action }, e.target) }, o.label))),
+      q.by === 'claude' || s.watch ? [ta, h('div', { class: 'toolbar' }, h('button', { class: 'primary', onclick: (e) => answer({ answer: 'send', text: ta.value }, e.target) }, 'Send to Claude'))] : null);
+  })() : null;
+  const r = s.report;
+  return h('div', { class: 'panel' }, h('h2', {}, 'CI'),
+    h('div', {}, ciChip(x) || chip('no checks'), ' ', conflict ? chip('conflicts with the base', 'CONFLICTING') : null),
+    checks.failing?.length ? h('ul', { class: 'checks' }, checks.failing.map((c) => h('li', {}, c.url ? ext(c.url, c.name) : c.name)))
+      : h('p', { class: 'small muted' }, `${checks.total || 0} checks${checks.pending ? `, ${checks.pending} pending` : ''}.`),
+    x.state === 'OPEN' ? h('div', { class: 'toolbar' },
+      checks.failing?.length || conflict ? h('button', { title: 'One round in the PR\'s Claude session: find out why each check fails, fix small issues this change caused with a new commit, and report back (a larger decision comes back to you as a question). Nothing is pushed.',
+        onclick: () => openSend(x, 'ci') }, 'Investigate CI and fix…') : null,
+      s.watch ? h('button', { class: 'ghost', onclick: (e) => run('Stopped', () => action('ci-stop', { id: x.id }), e.target).then(reload) }, 'Stop taking CI to green')
+        : h('button', { class: 'primary', title: 'Poll the checks and fix each new failure in the session until CI is green', onclick: () => openCiWatch(x) }, 'Take CI to green…'),
+      v.ci?.runs?.length ? h('button', { class: 'ghost', title: `gh run rerun --failed for run${v.ci.runs.length > 1 ? 's' : ''} ${v.ci.runs.join(', ')}`,
+        onclick: (e) => { if (confirm(`Rerun the failed jobs of ${v.ci.runs.length} workflow run(s) on GitHub?`)) run((res) => (res.done.length ? `Reran ${res.done.length} run(s)${res.errors.length ? `; ${res.errors.join('; ')}` : ''}` : `Nothing reran: ${res.errors.join('; ')}`), () => action('ci-rerun', { id: x.id }), e.target).then(reload); } }, 'Rerun failed jobs') : null) : null,
+    s.watch || ['green', 'stopped', 'investigating'].includes(s.status) || q ? h('div', { class: 'ciWatch small' },
+      s.watch ? [h('b', {}, 'Taking CI to green: '), ciStatusChip(s), ` round ${s.rounds} of ${s.maxRounds}`, h('div', { class: 'muted' }, [s.autoPush ? 'pushes the fixes' : 'you push the fixes', s.rerunFlaky ? 'reruns flaky jobs' : 'asks before rerunning'].join(' · '), ` · since ${ago(s.since)}`)]
+        : s.status !== 'idle' && s.status !== 'decision' ? [ciStatusChip(s), ' ', !s.watch && ['green', 'stopped'].includes(s.status) ? h('button', { class: 'small ghost', onclick: (e) => run(null, () => action('ci-dismiss', { id: x.id }), e.target).then(reload) }, 'Clear') : null] : null) : null,
+    answerBox,
+    r ? h('div', { class: 'ciReport' }, h('div', { class: 'small' }, h('b', {}, 'Claude\'s last report '), chip(OUTCOME[r.outcome]?.[0] || r.outcome, OUTCOME[r.outcome]?.[1] || ''), ' ', h('span', { class: 'muted' }, ago(r.at))),
+      r.summary && !(q && q.by === 'claude') ? h('div', { class: 'small' }, md(r.summary)) : null) : null,
+    s.log?.length ? h('details', { class: 'small' }, h('summary', {}, `CI log (${s.log.length})`), h('ul', { class: 'checks' }, s.log.slice().reverse().map((l) => h('li', {}, h('span', { class: 'muted' }, `${ago(l.at)} `), l.text)))) : null,
+    x.url ? h('p', { class: 'small' }, ext(`${x.url}/checks`, 'All checks on GitHub ↗')) : null);
+}
+
+function openCiWatch(x) {
+  const box = (checked) => h('input', { type: 'checkbox', checked });
+  const push = box(true); const rerun = box(true);
+  const max = h('input', { type: 'number', min: '1', max: '20', value: '5', class: 'num' });
+  const d = h('dialog', {},
+    h('h2', {}, `Take CI to green on ${short(x)}`),
+    h('p', { class: 'small' }, 'The desk polls the PR\'s checks. Each new failure goes to the PR\'s Claude session, which fixes the small issues this change caused with a new commit and reports back. Flaky or unrelated failures need no code change. A fix that needs a larger decision (another approach, loosening or skipping a test, work outside the PR) comes back here as a question for you. Claude itself never pushes, reruns or posts.'),
+    h('div', { class: 'ciOpts' },
+      h('label', {}, push, ' Push the fix commits Claude reports (fast-forward to the PR branch, never forced)'),
+      h('label', {}, rerun, ' Rerun the failed jobs Claude finds flaky or unrelated (else ask me)'),
+      h('label', {}, 'Ask me after ', max, ' rounds')),
+    h('menu', {}, h('button', { class: 'ghost', onclick: () => d.close() }, 'Cancel'),
+      h('button', { class: 'primary', onclick: (e) => run((s) => `Taking CI to green: ${ciStatusText(s)}`, () => action('ci-watch', { id: x.id, autoPush: push.checked, rerunFlaky: rerun.checked, maxRounds: Number(max.value) || 5 }), e.target)
+        .then(() => { d.close(); renderItem($('#main'), x.id, { keepScroll: true }); }) }, 'Start')));
+  d.addEventListener('close', () => d.remove());
+  document.body.append(d); d.showModal();
 }
 
 function renderSession(body, v) {

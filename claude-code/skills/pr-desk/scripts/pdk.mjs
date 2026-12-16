@@ -12,13 +12,14 @@ import * as tmux from './lib/tmux.mjs';
 import * as work from './lib/work.mjs';
 import * as jobs from './lib/jobs.mjs';
 import * as changes from './lib/changes.mjs';
+import * as ci from './lib/ci.mjs';
 import * as G from './lib/github.mjs';
 import { addRepo, slugOfClone } from './lib/repos.mjs';
 import { serve, token, DEFAULT_PORT, ACTIONS } from './lib/server.mjs';
 import { urlFor } from './lib/listen.mjs';
 
 const argv = process.argv.slice(2);
-const TEXT = new Set(['prompt', 'body', 'title', 'summary', 'reason', 'note', 'text', 'instructions']);
+const TEXT = new Set(['prompt', 'body', 'title', 'summary', 'reason', 'note', 'text', 'instructions', 'options']);
 function opts(list) {
   const o = { _: [] };
   for (let i = 0; i < list.length; i++) {
@@ -99,6 +100,9 @@ const HELP = `pdk — pr-desk engine (my PRs, their review feedback, worktrees a
   reply <feedback-id> (--body "…" | --body-file f) [--resolve]   save a reply draft (posted from the UI)
   comments <item> [--all] [--json]         my comments on the local changes (the Changes tab), with ids
   comment-done <comment-id> [--note "…" | --note-file f]   mark a comment on the local changes addressed
+  ci-report [<item>] --outcome fixed|flaky|decide|none (--summary "…" | --summary-file f) [--options "a|b"]
+                                           a session's report on a CI round (the desk pushes / reruns / asks me)
+  ci <item>                                the CI watch, Claude's latest report, an open question
   brief <item>                             what a session on the item reads first
   new --repo R --branch B [--base master] [--title T] (--prompt "…" | --prompt-file f) [--no-open]
   register <path> [--title T] [--open new|continue]
@@ -196,6 +200,13 @@ async function main() {
       const c = changes.done(Number(sub), text(o, 'note'));
       out(`comment ${c.id} on ${changes.where(c)} marked done`); return;
     }
+    case 'ci-report': {
+      const it = itemRef(sub && !sub.startsWith('--') ? sub : undefined);
+      const s = ci.report(it.id, { outcome: o.outcome, summary: text(o, 'summary') || '', options: o.options || [] });
+      out(`reported ${o.outcome} on ${db.label(it)}; ${s.status === 'decision' ? 'the question waits for the user in the desk' : s.watch ? `the desk ${s.status === 'push' ? (s.autoPush ? 'pushes the fix' : 'waits for the user to push the fix') : s.status === 'rerun' ? 'reruns the failed jobs' : 'watches the checks'} next` : 'it shows on the desk\'s CI panel'}`);
+      return;
+    }
+    case 'ci': { const it = itemRef(sub); out({ ...ci.get(it.id), log: undefined }); return; }
     case 'brief': out(work.brief(itemRef(sub).id)); return;
     case 'new': {
       if (process.env.PDK_JOB) die('refused inside a job');

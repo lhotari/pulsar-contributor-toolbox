@@ -89,7 +89,7 @@ export function checks(pr) {
     : { name: x.context, state: x.state, url: x.targetUrl });
   const failing = list.filter((x) => ['FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(x.state));
   const pending = list.filter((x) => ['PENDING', 'QUEUED', 'IN_PROGRESS', 'EXPECTED', 'WAITING'].includes(x.state));
-  return { state: c?.statusCheckRollup?.state || null, failing, pending: pending.length, total: list.length, committedAt: c?.committedDate || null };
+  return { state: c?.statusCheckRollup?.state || null, failing, pending: pending.length, total: list.length, committedAt: c?.committedDate || null, sha: c?.oid || null };
 }
 
 /**

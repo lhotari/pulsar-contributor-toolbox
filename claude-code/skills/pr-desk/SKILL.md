@@ -49,6 +49,14 @@ Every PR gets a worktree in the repository's checkout. When a PR is first tracke
 
 The Branch & CI tab shows the worktree against the PR head (to push / behind the PR), uncommitted changes, commits on top of the base and how far behind the base it is, failing checks with links. **Push** is a fast-forward to the PR branch (also from a worktree that has it under another name, unless that branch tracks a different one), to the remote the PR's head repository is, checked against the remote's push URL in the worktree itself; local work pushes to my fork, never upstream by default; **Force push (lease)** leases on the PR head the desk knows; **Fast-forward to the PR head** when it was pushed from elsewhere. Base branches are never pushed.
 
+## CI
+
+The CI panel (Branch & CI) on an open PR:
+
+- **Investigate CI and fix…** — one round in the PR's Claude session: for each failing check, find out why (investigate-ci), fix what this change broke when the fix is small and clear (a new commit, never a rewrite of pushed commits), leave flaky or unrelated failures alone, and bring anything larger (another approach, loosening or skipping a test, work outside the PR, unsure) back as a question. Claude reports with `pdk ci-report i<id> --outcome fixed|flaky|decide|none --summary "…" [--options "a|b"]`; the report and any question show on the panel. Nothing is pushed.
+- **Take CI to green…** — a watch the server runs (re-reading the PR every 2 minutes): each new failure on the head (a new head or new failed jobs) goes to the session as the next round; a reported fix is pushed (fast-forward, if "push the fixes" is ticked, else it waits for my Push); a "flaky" report reruns the failed jobs (`gh run rerun --failed`, retried until the run can be rerun; else it asks me); a question, uncommitted changes after a fix, a worktree behind the PR, a failed push, no report for two hours, or reaching the round limit (default 5) stop it for my answer: an option button, or text typed into the session. It ends when every check on the head passes, or the PR closes. Ticking push/rerun when starting is what authorizes those actions for this PR; Claude itself never pushes, reruns or posts.
+- **Rerun failed jobs** — the failing checks' workflow runs, after a confirmation.
+
 ## Claude sessions in tmux
 
 One window per item in the tmux session from Settings (default: the attached one), running `claude` in the worktree with `references/session-system-prompt.md` appended and `PDK_ITEM`, `PDK`, `PDK_HOME` in its environment.
@@ -57,7 +65,7 @@ One window per item in the tmux session from Settings (default: the attached one
 - **Attaching a worktree I worked in with Claude resumes that conversation** (on sync, Create worktree, Register): the latest conversation started in the worktree; for a subagent's worktree (`.claude/worktrees/agent-<id>`, which has none of its own) the conversation that spawned the agent, found through its `subagents/agent-<id>.meta.json`, resumed in its own directory with the worktree added (`--add-dir`). Its first prompt tells it the desk now tracks the PR and where the worktree is. A conversation another `claude` process has open is not resumed twice.
 - Prompts are typed in once Claude shows its input box; when it does not (a trust or login question) the Session tab shows "Send the waiting prompt now". Send refuses while a question or permission prompt is open (Enter would answer it).
 - **Shell** — splits the window with a shell in the worktree on the right (made once, tagged, then selected). Send, Peek and prompts always target Claude's pane.
-- **Send…** — free text or a preset: *address the ticked feedback in code, then draft replies*, *update the ticked reply drafts to the latest changes*, *fix the failing CI*, *merge the latest base*, *revise the local changes per my comments on the diff*, *commit the uncommitted changes*, *push and create the PR* (pulsar-create-pr for apache/pulsar), *where does this stand*. A closed window is started first.
+- **Send…** — free text or a preset: *address the ticked feedback in code, then draft replies*, *update the ticked reply drafts to the latest changes*, *investigate CI and fix*, *merge the latest base*, *revise the local changes per my comments on the diff*, *commit the uncommitted changes*, *push and create the PR* (pulsar-create-pr for apache/pulsar), *where does this stand*. A closed window is started first.
 - **Peek** — the Session tab shows Claude's pane live.
 
 ## Answering review feedback
@@ -85,7 +93,7 @@ The **Changes** tab shows the worktree's diff with my comments on its lines, for
 
 ## Session and worker commands
 
-Sessions (and the user) use: `node "$PDK" brief <item>`, `feedback <item> [--ids 3,5] [--all]`, `reply <feedback-id> --body-file f [--resolve]`, `comments <item> [--all]`, `comment-done <comment-id> --note "…"`, `show <item>`. `<item>` is `i<id>`, a PR number, or a worktree path; inside a session `$PDK_ITEM` is the default.
+Sessions (and the user) use: `node "$PDK" brief <item>`, `feedback <item> [--ids 3,5] [--all]`, `reply <feedback-id> --body-file f [--resolve]`, `comments <item> [--all]`, `comment-done <comment-id> --note "…"`, `ci-report <item> --outcome … --summary "…"`, `ci <item>`, `show <item>`. `<item>` is `i<id>`, a PR number, or a worktree path; inside a session `$PDK_ITEM` is the default.
 
 A headless worker (prompt starts "You are a headless worker for the pr-desk skill"): `node "$PDK" job show <job>` (the PR, the worktree, whether it is at the PR head, each piece of feedback with its conversation), read the code at the PR head, write the job's `answers.json` as `{"answers": [{"feedbackId", "verdict", "reply", "resolve", "plan", "evidence"}], "summary"}`, `job import <job> --file …`, then `job done <job> --summary "…"` or `job fail <job> --reason "…"`. Replies are public: first person, short, specific; no tooling or review-pipeline talk; never disclose a security issue.
 

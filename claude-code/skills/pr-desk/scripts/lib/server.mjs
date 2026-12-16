@@ -15,6 +15,7 @@ import * as tmux from './tmux.mjs';
 import * as work from './work.mjs';
 import * as jobs from './jobs.mjs';
 import * as changes from './changes.mjs';
+import * as ci from './ci.mjs';
 import * as G from './github.mjs';
 import { addRepo } from './repos.mjs';
 
@@ -51,7 +52,14 @@ function row(x) {
     worktree: it.worktree ? git.tilde(it.worktree) : null, worktreeMissing: !!it.worktree && !fs.existsSync(it.worktree),
     comments: db.get(`SELECT COUNT(*) n FROM change_comments WHERE item_id = ? AND state != 'done'`, it.id).n,
     session: alive ? 'open' : git.claudeSessionExists(it.claude_session) ? 'resumable' : null,
-    hold: it.hold, holdUntil: it.hold_until, holdOnActivity: !!it.hold_mark, note: it.note, job: job || null };
+    hold: it.hold, holdUntil: it.hold_until, holdOnActivity: !!it.hold_mark, note: it.note, job: job || null, ciDesk: ciSummary(it.id) };
+}
+
+/** The CI watch and question of an item, for the board (null when there is nothing to show). */
+function ciSummary(id) {
+  const s = ci.get(id);
+  if (!s.watch && !s.question && s.status !== 'investigating') return null;
+  return { watch: s.watch, status: s.status, rounds: s.rounds, maxRounds: s.maxRounds || null, question: !!s.question };
 }
 
 function items() {
@@ -81,6 +89,7 @@ function itemView(id) {
     item: { ...row(db.get('SELECT * FROM items WHERE id = ?', it.id)), facts: it.facts, head: it.head_sha, headRepo: it.head_repo, prompt: it.prompt,
       worktreeFull: it.worktree, owned: !!it.worktree_owned, checkout: repo.checkout },
     feedback: newerCommits(it, db.feedbackOf(it.id)),
+    ci: { ...ci.get(it.id), runs: ci.failedRuns(it) },
     tmux: tmux.info(it),
     jobs: db.all('SELECT id, type, status, args, result, created_at, finished_at FROM jobs WHERE item_id = ? ORDER BY id DESC LIMIT 10', it.id).map((j) => ({ ...j, args: db.J(j.args, {}), result: db.J(j.result) })),
     events: db.all('SELECT e.*, i.repo, i.number, i.branch FROM events e LEFT JOIN items i ON i.id = e.item_id WHERE e.item_id = ? ORDER BY e.id DESC LIMIT 50', it.id),
@@ -182,8 +191,16 @@ export const ACTIONS = {
     if (a.comments?.length) { changes.markSent(a.comments); db.event(id, `Sent ${a.comments.length} comment(s) on the local changes to the Claude session`); }
     // Feedback whose instructions went out with this text (archived once Claude drafts their replies).
     if (a.feedback?.length) desk.markInstructionsSent(a.feedback.map(Number));
+    // "Investigate CI and fix": Claude's report on it shows on the CI panel.
+    if (a.ci) ci.markInvestigating(id);
     return r;
   },
+  // CI: one round of "investigate and fix" in the session, or a watch that takes it to green.
+  'ci-watch': async (a) => { ci.startWatch(num(a.id), a); return ci.tick(num(a.id), { send: ACTIONS.send, force: true }); },
+  'ci-stop': (a) => ci.stopWatch(num(a.id)),
+  'ci-answer': (a) => ci.answer(num(a.id), { action: a.answer || 'send', text: a.text || '' }, { send: ACTIONS.send }),
+  'ci-rerun': (a) => ci.rerun(num(a.id)),
+  'ci-dismiss': (a) => { const s = ci.get(num(a.id)); if (s.watch) throw new Error('stop the watch first'); db.meta(`ci-${num(a.id)}`, null); return {}; },
   // Comments on the local changes (the Changes tab)
   'change-comment': (a) => changes.save(a),
   'change-comment-delete': (a) => { changes.remove(num(a.cid)); return {}; },
@@ -257,7 +274,7 @@ export function serve({ port = null, open = false } = {}) {
       if (req.method === 'POST' && ep === 'action') {
         const a = await readBody(req); const fn = ACTIONS[a.action];
         if (!fn) return send(400, { error: `unknown action ${a.action}` });
-        const writes = ['post', 'push', 'pull', 'worktree', 'remove-worktree', 'new-work', 'register', 'open', 'send'].includes(a.action);
+        const writes = ['post', 'push', 'pull', 'worktree', 'remove-worktree', 'new-work', 'register', 'open', 'send', 'ci-watch', 'ci-answer', 'ci-rerun'].includes(a.action);
         const key = a.id ? `i${a.id}` : a.action;
         if (writes) { if (locks.has(key)) return send(409, { error: 'another action on this item is still running' }); locks.add(key); }
         try { const r = await fn(a); dispatch(); return send(200, r ?? {}); } finally { if (writes) locks.delete(key); }
@@ -272,6 +289,8 @@ export function serve({ port = null, open = false } = {}) {
     if (every > 0 && Date.now() - last >= every) { db.meta('lastSync', db.now()); desk.syncAll().catch((e) => console.error(`sync: ${e.message}`)); }
   };
   setInterval(loop, 60_000).unref?.();
+  // Taking CI to green: each watched PR is re-read every few minutes; reports and pushes are acted on sooner.
+  setInterval(() => { ci.tickAll({ send: ACTIONS.send }).catch((e) => console.error(`ci: ${e.message}`)); }, 30_000).unref?.();
   const server = listenAll(() => http.createServer((req, res) => { handle(req, res).catch((e) => { res.writeHead(500).end(e.message); }); }), lc, (addresses) => {
     db.meta('server', JSON.stringify({ pid: process.pid, port: lc.port, addresses, at: db.now() }));
     const links = addresses.map((a) => urlFor(a, lc.port, tok));

@@ -9,6 +9,7 @@ import * as G from './github.mjs';
 import { storePr, refresh } from './desk.mjs';
 import { PDK } from './tmux.mjs';
 import * as changes from './changes.mjs';
+import * as ci from './ci.mjs';
 
 /** Which followed repository a directory belongs to (its main checkout is the repo's checkout, or a remote matches). */
 export function repoOfDir(dir) {
@@ -163,10 +164,7 @@ export function preset(id, kind, { ids = [], text = '' } = {}) {
     const mine = text?.trim() ? `\n\nMy instructions:\n${text.trim()}` : '';
     return `Bring my reply drafts on ${db.label(it)} up to date with the code as it is now. They were written earlier, and commits or uncommitted changes made since may already do what a draft promises, change what it describes, or move the file:line it points at:\n${items.join('\n')}\n\nRead each with its conversation and whole draft: \`node ${PDK} feedback i${id} --ids ${list.map((f) => f.id).join(',')}\`. Check the current code here, \`git status\` and \`git log --since="${oldest}"\`; the PR head on GitHub is ${String(it.head_sha || '').slice(0, 10) || 'not known'} (a commit not pushed yet is pushed before the replies are posted). Rewrite a draft only where it no longer matches: say what changed and where (the commit, file:line), keep the rest of its wording and intent. Save each updated one with \`node ${PDK} reply <id> --body-file <file>\` (a draft I wrote myself stays, and yours shows beside it as a suggestion). Leave an accurate draft alone. Then tell me in a few lines which drafts you changed and which still hold. Don't change code, commit, push or post.${mine}`;
   }
-  if (kind === 'ci') {
-    const f = it.facts?.checks?.failing || [];
-    return `CI failed on ${db.label(it)} (head ${String(it.head_sha || '').slice(0, 10)}): ${f.map((x) => `${x.name} ${x.url || ''}`).join('; ') || 'see the PR checks'}.\nFind out why (the investigate-ci skill can download the logs), tell me whether it is caused by this change or is flaky/unrelated, and fix what this change broke with a new commit. Don't push.${extra}`;
-  }
+  if (kind === 'ci') return ci.prompt(id, { text });
   if (kind === 'merge') {
     const repo = db.repo(it.repo); const up = repo.upstream_remote || 'origin';
     return `Merge the latest ${up}/${it.base_ref || 'master'} into this branch (git fetch ${up} ${it.base_ref || 'master'} first) and resolve the conflicts, keeping both sides' intent. Build and test the touched modules. Don't push.${extra}`;

@@ -292,3 +292,11 @@ main { min-width: 0; }
 .rereview label { display: inline-flex; gap: 4px; align-items: center; }
 .commitFirst { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
 .commitFirst .commitMsg { flex: 1; }
+
+/* CI: the watch, Claude's report, a question for me */
+.ciWatch { margin: 8px 0; }
+.ciQuestion { margin: 8px 0; padding: 8px 10px; border: 1px solid var(--attn); border-radius: 8px; background: var(--attn-bg); }
+.ciQuestion textarea { width: 100%; margin-top: 6px; }
+.ciReport { margin: 8px 0; }
+.ciOpts { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+.ciOpts input.num { width: 4em; }
