@@ -192,6 +192,11 @@ export function status(repo, it) {
     s.behindBase = Number(git(wt, ['rev-list', '--count', `HEAD..${up}/${base}`]).out) || 0;
     s.commits = git(wt, ['log', '--format=%H%x09%cr%x09%s', '-n', '40', `${up}/${base}..HEAD`]).out.split('\n').filter(Boolean)
       .map((l) => { const [sha, when, ...subj] = l.split('\t'); return { sha, when, subject: subj.join('\t') }; });
+    // Of the commits to push, those already on the base (brought in by merging it) are not new work.
+    if (s.ahead > 0) {
+      const own = git(wt, ['rev-list', '--count', 'HEAD', `^${s.baseRef}`, ...(it.head_sha && !s.unknown ? [`^${it.head_sha}`] : s.pushed ? ['^@{push}'] : [])]);
+      if (own.ok) s.aheadFromBase = Math.max(0, s.ahead - Number(own.out));
+    }
   }
   return s;
 }

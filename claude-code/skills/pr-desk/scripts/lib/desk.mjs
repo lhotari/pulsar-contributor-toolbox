@@ -253,7 +253,7 @@ export function postProblems(itemId, list) {
     // Uncommitted changes refuse posting outright (no "post anyway"): replies would describe code nobody can see.
     if (st.dirtyCount) problems.push({ label: 'uncommitted', blocking: true, committable: !st.behind, files: st.dirty,
       text: `${st.dirtyCount} uncommitted change(s) in the worktree; replies that refer to them would describe code that is not on the PR` });
-    if (st.ahead > 0) problems.push({ label: 'unpushed', pushable: !st.behind, text: `${st.ahead} commit(s) in the worktree are not pushed to the PR yet; replies that refer to them would point at nothing` });
+    if (st.ahead > 0) problems.push({ label: 'unpushed', pushable: !st.behind, text: `${st.ahead - (st.aheadFromBase || 0)} commit(s)${st.aheadFromBase ? ` (and ${st.aheadFromBase} from the base, merged in)` : ''} in the worktree are not pushed to the PR yet; replies that refer to them would point at nothing` });
   }
   return [...problems, ...lints(list)];
 }

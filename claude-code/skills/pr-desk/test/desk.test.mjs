@@ -542,3 +542,17 @@ test('taking CI to green: a failure goes to the session, the reported fix is pus
   assert.equal(work.preset(one.id, 'ci').includes('ci-report'), true, 'the one-off preset asks for the same report');
   db.meta(`ci-${one.id}`, null);
 });
+
+test('commits brought in by merging the base are counted apart from the ones to push', async () => {
+  const one = db.itemByPr('o/r', 1); const wt = one.worktree; const before = sh(wt, 'rev-parse', 'HEAD');
+  db.update('items', one.id, { head_sha: before });
+  // Two commits land on the base; the branch merges it and adds a fix.
+  sh(CO, 'checkout', '-q', 'master'); for (const n of ['m1', 'm2']) { fs.writeFileSync(path.join(CO, `${n}.txt`), n); sh(CO, 'add', '.'); sh(CO, 'commit', '-qm', n); }
+  sh(CO, 'push', '-q', 'origin', 'master'); sh(wt, 'fetch', '-q', 'origin');
+  sh(wt, '-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '-q', '--no-edit', 'origin/master');
+  fs.writeFileSync(path.join(wt, 'own.txt'), 'x'); sh(wt, 'add', 'own.txt'); sh(wt, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'own fix');
+  const st = git.status(db.repo('o/r'), db.item(one.id));
+  assert.equal(st.ahead, 4); assert.equal(st.aheadFromBase, 2, 'm1 and m2 are on the base');
+  assert.match(desk.postProblems(one.id, []).find((p) => p.label === 'unpushed').text, /^2 commit\(s\) \(and 2 from the base, merged in\)/);
+  sh(wt, 'reset', '-q', '--hard', before);
+});

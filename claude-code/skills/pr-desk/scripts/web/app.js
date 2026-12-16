@@ -715,6 +715,11 @@ function renderChanges(body, v) {
     d.files.length ? d.files.map(fileView) : h('div', { class: 'empty' }, C.scope === 'local' ? 'Nothing local: the worktree matches what is pushed. Pick "Whole branch vs base" to comment on all of it.' : 'No changes.'));
 }
 
+/** "N to push", with the commits that came from merging the base counted apart (they are not new work). */
+const aheadChip = (st) => (st.aheadFromBase ? chip(`${st.ahead - st.aheadFromBase} to push (+${st.aheadFromBase} from the base)`, 'warn',
+  `${st.ahead - st.aheadFromBase} commit(s) of this branch (merge commits included) and ${st.aheadFromBase} commit(s) already on ${st.baseRef}, brought in by merging it; they do not add to the PR's diff`)
+  : chip(`${st.ahead} to push`, 'warn'));
+
 async function renderBranch(body, v) {
   const x = v.item; const main = $('#main');
   fill(body, h('div', { class: 'muted' }, 'Reading the worktree…'));
@@ -731,13 +736,13 @@ async function renderBranch(body, v) {
               h('span', {}, 'Branch'), h('span', {}, h('code', {}, st.branch || 'detached HEAD'), st.wrongBranch ? chip(`pushes to ${x.branch}`, 'info', 'This worktree has the PR under another branch name (or detached); Push sends HEAD to the PR branch') : null),
               h('span', {}, 'HEAD'), h('span', { class: 'mono' }, String(st.head).slice(0, 12)),
               x.number ? [h('span', {}, 'vs PR head'), h('span', {}, st.unknown ? h('span', { class: 'muted' }, st.unknown)
-                : st.ahead === 0 && st.behind === 0 ? chip('same as the PR', 'ok') : [st.ahead ? chip(`${st.ahead} to push`, 'warn') : null, ' ', st.behind ? chip(`${st.behind} behind the PR`, 'bad', 'pushed from elsewhere') : null])]
-                : [h('span', {}, 'Pushed'), h('span', {}, st.pushed ? (st.ahead ? chip(`${st.ahead} to push`, 'warn') : chip('up to date', 'ok')) : chip('not pushed yet', 'local'))],
+                : st.ahead === 0 && st.behind === 0 ? chip('same as the PR', 'ok') : [st.ahead ? aheadChip(st) : null, ' ', st.behind ? chip(`${st.behind} behind the PR`, 'bad', 'pushed from elsewhere') : null])]
+                : [h('span', {}, 'Pushed'), h('span', {}, st.pushed ? (st.ahead ? aheadChip(st) : chip('up to date', 'ok')) : chip('not pushed yet', 'local'))],
               h('span', {}, 'Changes'), h('span', {}, st.dirtyCount ? chip(`${st.dirtyCount} uncommitted`, 'warn', st.dirty.join('\n')) : chip('clean', 'ok')),
               st.baseRef ? [h('span', {}, 'Base'), h('span', {}, h('code', {}, st.baseRef), ' ', st.behindBase ? chip(`${st.behindBase} commits behind (as of the last fetch)`, st.behindBase > 50 ? 'warn' : '') : chip('up to date', 'ok'))] : null),
             h('div', { class: 'toolbar' },
               h('button', { class: 'primary', disabled: !canPush, title: x.number ? 'git push (fast-forward only) to the PR branch' : 'git push -u to the branch\'s push remote (your fork)',
-                onclick: (e) => { if (confirm(`Push ${st.branch} (${String(st.head).slice(0, 10)})${st.ahead ? `, ${st.ahead} new commit(s)` : ''}?`)) run((r) => `Pushed to ${r.remote}`, () => action('push', { id: x.id }), e.target).then(() => renderItem(main, x.id)).catch((err) => { if (err.code === 'REJECTED') toast('The push was rejected (not a fast-forward). Pull the PR head first, or force with lease if you rewrote history.', true); }); } }, x.number ? 'Push' : 'Push branch'),
+                onclick: (e) => { if (confirm(`Push ${st.branch} (${String(st.head).slice(0, 10)})${st.ahead ? `, ${st.ahead - (st.aheadFromBase || 0)} new commit(s)${st.aheadFromBase ? ` and ${st.aheadFromBase} from the base brought in by merging it` : ''}` : ''}?`)) run((r) => `Pushed to ${r.remote}`, () => action('push', { id: x.id }), e.target).then(() => renderItem(main, x.id)).catch((err) => { if (err.code === 'REJECTED') toast('The push was rejected (not a fast-forward). Pull the PR head first, or force with lease if you rewrote history.', true); }); } }, x.number ? 'Push' : 'Push branch'),
               x.number && st.behind > 0 && !st.ahead ? h('button', { title: 'Fetch and fast-forward the worktree to the PR head', onclick: (e) => run('Fast-forwarded to the PR head', () => action('pull', { id: x.id }), e.target).then(() => renderItem(main, x.id)) }, 'Fast-forward to the PR head') : null,
               x.number && st.ahead > 0 && st.behind > 0 ? h('button', { class: 'danger', title: 'git push --force-with-lease against the PR head the desk knows', onclick: (e) => { if (confirm(`Force-push ${st.branch}? The PR's ${st.behind} commit(s) not in your branch are replaced (lease on ${String(x.head).slice(0, 10)}).`)) run((r) => `Force-pushed to ${r.remote}`, () => action('push', { id: x.id, force: true }), e.target).then(() => renderItem(main, x.id)); } }, 'Force push (lease)') : null,
               h('button', { class: 'ghost', onclick: () => openSend(x, 'merge') }, 'Merge latest base…'),
