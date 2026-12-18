@@ -19,6 +19,7 @@ const prs = Object.values(st.prs);
 if (args[0] === 'auth') ok('ok');
 if (args[0] === 'api' && args[1] === 'graphql') {
   if (q.includes('{ viewer {')) ok({ data: { viewer: { login: 'me' } } });
+  if (q.includes('unresolveReviewThread')) { st.writes.push({ unresolve: vars.id }); for (const p of prs) for (const t of p.reviewThreads.nodes) if (t.id === vars.id) t.isResolved = false; ok({ data: {} }); }
   if (q.includes('resolveReviewThread')) { st.writes.push({ resolve: vars.id }); for (const p of prs) for (const t of p.reviewThreads.nodes) if (t.id === vars.id) t.isResolved = true; ok({ data: {} }); }
   if (q.includes('search(')) {
     const head = /head:(\S+)/.exec(vars.q || '')?.[1];

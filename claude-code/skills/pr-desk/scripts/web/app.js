@@ -266,7 +266,18 @@ async function loadItem(id) { S.item = await api(`item?id=${id}`); return S.item
 async function renderItem(main, id, { keepScroll = false } = {}) {
   const y = window.scrollY;
   if (!S.item || S.item.item.id !== id) { S.sel = new Set(); S.selSeen = new Set(); S.noPost = new Set(); S.expanded = new Set(); S.showAll = false; S.chg = freshChg(); S.changes = null; }
+  const first = !S.item || S.item.item.id !== id;
   const v = await loadItem(id); const x = v.item;
+  // Opening a PR whose copy is more than two minutes old re-reads it from GitHub (threads resolved there, new
+  // comments), and redraws only when something changed.
+  if (first && x.number && x.state === 'OPEN' && Date.now() - Date.parse(x.synced || 0) > 120_000) {
+    action('sync-item', { id }).then(async () => {
+      if (S.view !== 'item' || S.item?.item.id !== id) return;
+      const nv = await api(`item?id=${id}`).catch(() => null);
+      const sig = (w) => JSON.stringify([w.item.prUpdated, w.item.head, w.feedback.map((f) => [f.id, f.needs, f.resolved, f.last_id, f.gone])]);
+      if (nv && sig(nv) !== sig(S.item)) { await flushAll(); renderItem(main, id, { keepScroll: true }); }
+    }).catch(() => {});
+  }
   const tabs = [['feedback', `Feedback${x.answer ? ` (${x.answer})` : ''}`], ['changes', `Changes${x.comments ? ` (${x.comments})` : ''}`], ['branch', 'Branch & CI'], ['session', 'Session'], ['activity', 'Activity']];
   // A refresh reads the diff before redrawing (no flash, the scroll stays); the first visit draws the page first.
   // The code each review thread is about, read in the worktree.
@@ -405,7 +416,10 @@ function feedbackCard(f, me, x) {
           f.kind === 'thread' && !f.resolved ? h('label', { class: 'toggle', title: 'Resolve the thread right after posting the reply' }, h('input', { type: 'checkbox', checked: !!f.resolve, onchange: (e) => scheduleSave(f.id, { resolve: e.target.checked }, stateEl) }), 'resolve after posting') : null,
           h('label', { class: 'toggle', title: 'Include this reply when you click "Post"' }, h('input', { type: 'checkbox', checked: !S.noPost.has(f.id), onchange: (e) => { if (e.target.checked) S.noPost.delete(f.id); else S.noPost.add(f.id); updateFootbar(); } }), 'post'),
           f.needs === 'answer' ? h('button', { class: 'small ghost', title: 'No reply needed (e.g. a 👍, or you answered elsewhere); comes back when someone writes again', onclick: () => run('Marked handled', () => action('handled', { fid: f.id })).then(() => renderItem(main, x.id, { keepScroll: true })) }, 'No reply needed')
-            : f.handled_mark ? h('button', { class: 'small ghost', onclick: () => run('Unmarked', () => action('handled', { fid: f.id, handled: false })).then(() => renderItem(main, x.id, { keepScroll: true })) }, 'Undo "no reply needed"') : null),
+            : f.handled_mark ? h('button', { class: 'small ghost', onclick: () => run('Unmarked', () => action('handled', { fid: f.id, handled: false })).then(() => renderItem(main, x.id, { keepScroll: true })) }, 'Undo "no reply needed"') : null,
+          f.kind === 'thread' ? h('button', { class: 'small ghost', title: f.resolved ? 'Unresolve the thread on GitHub' : 'Resolve the thread on GitHub now, without posting a reply',
+            onclick: async (e) => { await flushAll(); if (!f.resolved && f.reply?.trim() && !confirm('Resolve without posting? The reply draft stays here unposted.')) return; run(f.resolved ? 'Thread unresolved' : 'Thread resolved', () => action('resolve-thread', { fid: f.id, resolve: !f.resolved }), e.target).then(() => renderItem(main, x.id, { keepScroll: true })); } },
+            f.resolved ? 'Unresolve' : 'Resolve') : null),
         ta) : null));
 }
 

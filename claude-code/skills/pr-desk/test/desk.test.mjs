@@ -556,3 +556,17 @@ test('commits brought in by merging the base are counted apart from the ones to 
   assert.match(desk.postProblems(one.id, []).find((p) => p.label === 'unpushed').text, /^2 commit\(s\) \(and 2 from the base, merged in\)/);
   sh(wt, 'reset', '-q', '--hard', before);
 });
+
+test('a thread can be resolved, and unresolved, without posting a reply', async () => {
+  const one = db.itemByPr('o/r', 1);
+  const f = db.feedbackOf(one.id).find((x) => !x.gone && x.kind === 'thread' && !x.resolved && x.author !== 'me');
+  const writes = gh().writes.length;
+  let r = await desk.resolveThread(f.id, true);
+  assert.equal(r.resolved, 1); assert.equal(r.needs, 'none');
+  assert.deepEqual(gh().writes.slice(writes), [{ resolve: f.gh_id }], 'nothing posted, only resolved');
+  assert.equal(gh().prs[1].reviewThreads.nodes.find((t) => t.id === f.gh_id).isResolved, true);
+  r = await desk.resolveThread(f.id, false);
+  assert.equal(r.resolved, 0);
+  assert.deepEqual(gh().writes.at(-1), { unresolve: f.gh_id });
+  await assert.rejects(desk.resolveThread(db.feedbackOf(one.id).find((x) => x.kind !== 'thread').id), /only a review thread/);
+});

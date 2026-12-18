@@ -87,7 +87,7 @@ function itemView(id) {
   const it = db.item(id); const repo = db.repo(it.repo);
   return {
     item: { ...row(db.get('SELECT * FROM items WHERE id = ?', it.id)), facts: it.facts, head: it.head_sha, headRepo: it.head_repo, prompt: it.prompt,
-      worktreeFull: it.worktree, owned: !!it.worktree_owned, checkout: repo.checkout },
+      worktreeFull: it.worktree, owned: !!it.worktree_owned, checkout: repo.checkout, synced: it.synced_at, prUpdated: it.pr_updated_at },
     feedback: newerCommits(it, db.feedbackOf(it.id)),
     ci: { ...ci.get(it.id), runs: ci.failedRuns(it) },
     tmux: tmux.info(it),
@@ -103,6 +103,7 @@ export const ACTIONS = {
   // Feedback
   reply: (a) => desk.setReply(num(a.fid), { reply: a.reply, resolve: a.resolve, instructions: a.instructions, by: 'me' }),
   handled: (a) => desk.markHandled(num(a.fid), a.handled !== false),
+  'resolve-thread': (a) => desk.resolveThread(num(a.fid), a.resolve !== false),
   post: async (a) => desk.post(num(a.id), (a.ids || []).map(Number), { ack: a.ack || [], texts: a.texts || null, push: !!a.push, commit: a.commit ? String(a.commit) : null, rereview: (a.rereview || []).map(String) }),
   'lint-check': (a) => ({ lints: desk.postProblems(num(a.id), (a.ids || []).map((x) => db.feedback(Number(x))).filter((f) => f.reply)) }),
   // Drafting answers: by default in the PR's Claude session (the conversation that made the changes, resumed or

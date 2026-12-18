@@ -215,6 +215,22 @@ export function archiveInstructions(fid, by = 'claude') {
   return db.feedback(f.id);
 }
 
+/** Resolve (or unresolve) a review thread on GitHub without posting anything, then re-read the PR. */
+export async function resolveThread(fid, resolve = true) {
+  const f = db.feedback(fid);
+  if (f.kind !== 'thread') throw new Error('only a review thread can be resolved');
+  const r = await P.resolveThread(f.gh_id, resolve);
+  if (!r.ok) throw new Error(`${resolve ? 'resolving' : 'unresolving'} the thread failed: ${r.error}`);
+  // GitHub's read side can lag the mutation: record it now; the sync below confirms or corrects it.
+  db.update('feedback', f.id, { resolved: resolve ? 1 : 0, ...(resolve ? { needs: 'none', gh_needs: 'none', resolve: 0 } : {}), updated_at: db.now() });
+  db.event(f.item_id, `${resolve ? 'Resolved' : 'Unresolved'} ${f.author}'s thread${f.path ? ` on ${f.path}` : ''} (no reply posted)`);
+  await syncItem(f.item_id).catch(() => refresh(f.item_id));
+  const now = db.feedback(f.id);
+  if (!!now.resolved !== !!resolve) db.update('feedback', f.id, { resolved: resolve ? 1 : 0, ...(resolve ? { needs: 'none', gh_needs: 'none' } : {}) });
+  refresh(f.item_id);
+  return db.feedback(f.id);
+}
+
 /** "Handled" (no reply needed): holds until someone writes again. */
 export function markHandled(fid, handled = true) {
   const f = db.feedback(fid);
