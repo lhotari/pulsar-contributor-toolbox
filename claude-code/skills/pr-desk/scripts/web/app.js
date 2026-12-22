@@ -901,8 +901,19 @@ const TERM_STATE = {
   question: ['question open', 'warn', 'A question, a permission prompt or a menu is open: left alone.'],
   unknown: ['no input box', '', 'The screen does not show Claude\'s input box: left alone.'],
 };
+function peekPane(p) {
+  const d = $('#logDialog'); const pre = $('#logBody');
+  $('#logTitle').textContent = `${p.name} (${p.target} ${p.pane}), live view`;
+  const pull = async () => {
+    try { const r = await api(`terminal-peek?pane=${encodeURIComponent(p.pane)}&lines=150`); pre.textContent = r.alive ? r.text : 'The pane is closed.'; pre.scrollTop = pre.scrollHeight; }
+    catch (e) { pre.textContent = e.message; }
+  };
+  pull(); const t = setInterval(() => (d.open ? pull() : clearInterval(t)), 2000);
+  $('#logClose').onclick = () => d.close();
+  d.showModal();
+}
 async function renderTerminals(main) {
-  const list = await api('terminals');
+  const [list, closed] = await Promise.all([api('terminals'), api('terminals-closed')]);
   const idle = list.filter((p) => p.state === 'idle');
   const restartable = idle.filter((p) => p.restart);
   const waiting = list.filter((p) => p.restart && p.state !== 'idle');
@@ -912,6 +923,12 @@ async function renderTerminals(main) {
     const skipped = r.skipped.length ? `; skipped ${r.skipped.length} that stopped being idle (${r.skipped.map((x) => `${x.target} ${x.why}`).join(', ')})` : '';
     toast(`Typed ${r.command} into ${r.sent.length} session${r.sent.length === 1 ? '' : 's'}${skipped}`);
     setTimeout(() => S.view === 'terminals' && renderTerminals(main), 1500);
+  };
+  const closePane = async (p, btn) => {
+    const warn = p.state === 'idle' ? '' : `\n\nIt is not idle (${(TERM_STATE[p.state] || TERM_STATE.unknown)[0]}): a running turn, typed text or an open question is lost.`;
+    if (!confirm(`Close the Claude session in ${p.name} (${p.target} ${p.pane})? The conversation is kept and can be resumed.${warn}`)) return;
+    const r = await run(null, () => action('terminal-close', { pane: p.pane, force: p.state !== 'idle' }), btn).catch(() => null);
+    if (r) { toast(r.closed === 'window' ? 'Closed the tmux window' : 'Closed the pane'); renderTerminals(main); }
   };
   const confirmSend = (kind, panes, what, btn) => { if (confirm(`Type ${kind === 'restart' ? '/restart' : '/model default'} into ${what}?`)) sendTo(kind, panes, btn); };
   fill(main,
@@ -935,10 +952,26 @@ async function renderTerminals(main) {
           h('td', {}, p.item ? h('a', { href: `#/item/${p.item}` }, p.name) : p.name, h('div', { class: 'small muted' }, p.cwd || '')),
           h('td', {}, chip(label, cls, help)),
           h('td', {}, p.restart ? chip('/restart to apply', 'warn') : ''),
-          h('td', {}, p.state === 'idle' ? [
-            p.restart ? h('button', { class: 'small', onclick: (e) => sendTo('restart', [p.pane], e.target) }, 'Restart') : null,
-            h('button', { class: 'small ghost', onclick: (e) => sendTo('model-default', [p.pane], e.target) }, '/model default')] : null));
-      }))) : h('div', { class: 'empty' }, 'No Claude sessions in tmux.'));
+          h('td', {},
+            h('button', { class: 'small', title: 'Switch to this pane in tmux', onclick: (e) => run('Switched to the pane in tmux', () => action('terminal-show', { pane: p.pane }), e.target) }, 'Show'),
+            h('button', { class: 'small ghost', title: 'What the pane shows, refreshed live', onclick: () => peekPane(p) }, 'Peek'),
+            p.item ? h('button', { class: 'small ghost', title: 'A shell in the worktree, in a pane split beside Claude', onclick: (e) => run('Shell pane selected in tmux', () => action('shell', { id: p.item }), e.target) }, 'Shell') : null,
+            h('button', { class: 'small ghost', title: 'End this Claude session (the conversation is kept and can be resumed); the window goes too when only a worktree shell is left in it', onclick: (e) => closePane(p, e.target) }, 'Close'),
+            p.state === 'idle' ? [
+              p.restart ? h('button', { class: 'small', onclick: (e) => sendTo('restart', [p.pane], e.target) }, 'Restart') : null,
+              h('button', { class: 'small ghost', onclick: (e) => sendTo('model-default', [p.pane], e.target) }, '/model default')] : null));
+      }))) : h('div', { class: 'empty' }, 'No Claude sessions in tmux.'),
+    closed.length ? h('div', { class: 'panel' }, h('h2', {}, 'Recently closed'),
+      h('p', { class: 'small muted' }, 'Sessions closed here. Resume opens the same conversation again in a new tmux window: a PR\'s through its Start, any other with claude --resume in its directory.'),
+      h('table', {}, h('thead', {}, h('tr', {}, ['Closed', 'Window', 'Conversation', ''].map((t) => h('th', {}, t)))),
+        h('tbody', {}, closed.map((e) => h('tr', { class: 'row' },
+          h('td', { class: 'small' }, ago(e.at)),
+          h('td', {}, e.item ? h('a', { href: `#/item/${e.item}` }, e.name) : e.name, h('div', { class: 'small muted' }, e.cwd || '')),
+          h('td', { class: 'small' }, e.title || '', h('div', { class: 'muted' }, e.conversation ? e.conversation.slice(0, 8) : 'not known')),
+          h('td', {},
+            h('button', { class: 'small', disabled: !e.conversation && !e.item, title: 'Open the conversation again in a new tmux window',
+              onclick: (ev) => run('Resumed in a new tmux window', () => action('terminal-resume', { at: e.at }), ev.target).then(() => setTimeout(() => renderTerminals(main), 1500), () => {}) }, 'Resume'),
+            h('button', { class: 'small ghost', title: 'Remove it from this list', onclick: (ev) => run(null, () => action('terminal-forget', { at: e.at }), ev.target).then(() => renderTerminals(main), () => {}) }, 'Forget'))))))) : null);
 }
 
 // --- settings ---

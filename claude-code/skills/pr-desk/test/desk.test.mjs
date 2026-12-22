@@ -712,7 +712,34 @@ process.stdin.on('data', (d) => fs.appendFileSync(log, d));
     // One pane only.
     const one = await terminals.send('model-default', { panes: [byName.idle.pane] });
     assert.deepEqual(one.sent.map((p) => p.name), ['idle']);
+    // Show and Peek work on any pane; anything but a pane id is refused.
+    assert.match(terminals.peek(byName.busy.pane).text, /Booping/);
+    assert.equal(terminals.show(byName.busy.pane).window, byName.busy.window);
+    assert.equal(tmux.tmux(['display-message', '-p', '-t', 'term:', '#{window_name}']).out, 'busy');
+    assert.throws(() => terminals.show('term:0; kill-server'), /not a tmux pane id/);
+    // Close: a session that is not idle only with force; its conversation (Claude's record of the process) is kept
+    // in the closed list, and Resume opens it again with claude --resume in its directory.
+    const cfg = path.join(TMP, 'claude-config-term'); process.env.CLAUDE_CONFIG_DIR = cfg;
+    fs.mkdirSync(path.join(cfg, 'sessions'), { recursive: true });
+    const sid = '12345678-aaaa-bbbb-cccc-1234567890ab';
+    const pid = tmux.tmux(['display-message', '-p', '-t', byName.busy.pane, '#{pane_pid}']).out;
+    fs.writeFileSync(path.join(cfg, 'sessions', `${pid}.json`), JSON.stringify({ pid: Number(pid), sessionId: sid, cwd: TMP, name: 'Busy work' }));
+    assert.equal(terminals.conversationOf(byName.busy.pane).id, sid);
+    assert.throws(() => terminals.close(byName.busy.pane), /not idle \(busy\)/);
+    assert.equal(terminals.close(byName.busy.pane, { force: true }).closed, 'window');
+    assert.ok(!terminals.list().some((p) => p.name === 'busy'), 'the window is gone');
+    const [e] = terminals.closedList();
+    assert.deepEqual([e.name, e.conversation, e.cwd, e.title, e.item], ['busy', sid, TMP, 'Busy work', null]);
+    const argsLog = path.join(TMP, 'resume-args.log');
+    process.env.PDK_CLAUDE = path.join(BIN, 'claude-resume');
+    fs.writeFileSync(process.env.PDK_CLAUDE, `#!/bin/sh\necho "$PWD $@" > '${argsLog}'\nsleep 600\n`, { mode: 0o755 });
+    const res = terminals.resume(e);
+    assert.equal(res.resumed, sid);
+    for (let i = 0; i < 50 && !fs.existsSync(argsLog); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.equal(fs.readFileSync(argsLog, 'utf8').trim(), `${TMP} --resume ${sid}`);
+    assert.equal(terminals.closedList().length, 0, 'a resumed session leaves the closed list');
   } finally {
+    delete process.env.CLAUDE_CONFIG_DIR; delete process.env.PDK_CLAUDE;
     spawnSync('tmux', ['-L', sock, 'kill-server']);
     delete process.env.PDK_TMUX;
   }

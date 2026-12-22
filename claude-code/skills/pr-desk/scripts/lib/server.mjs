@@ -212,6 +212,21 @@ export const ACTIONS = {
   'close-window': (a) => { tmux.close(num(a.id)); return {}; },
   'open-editor': (a) => { const it = db.item(num(a.id)); spawn(process.env.PDK_EDITOR || 'code', [it.worktree], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref(); return {}; },
   // Claude sessions in tmux panes: /restart after an update, /model default after a model upgrade.
+  'terminal-show': (a) => terminals.show(a.pane),
+  'terminal-close': (a) => terminals.close(a.pane, { force: !!a.force }),
+  // A session closed from Terminals: the desk's item through its own Start (with the conversation that was closed),
+  // any other with claude --resume in its directory.
+  'terminal-resume': async (a) => {
+    const e = terminals.closedList().find((x) => x.at === a.at);
+    if (!e) throw new Error('that closed session is no longer listed');
+    if (e.item && db.get('SELECT id FROM items WHERE id = ?', e.item)) {
+      if (e.conversation) db.update('items', e.item, { claude_session: e.conversation });
+      const r = await ACTIONS.open({ id: e.item, mode: e.conversation ? 'resume' : null });
+      terminals.forgetClosed(e.at); return { ...r, item: e.item };
+    }
+    return terminals.resume(e);
+  },
+  'terminal-forget': (a) => { terminals.forgetClosed(a.at); return {}; },
   'terminals-send': async (a) => terminals.send(a.kind, { panes: Array.isArray(a.panes) ? a.panes.map(String) : null }),
   // Settings
   repo: async (a) => {
@@ -268,6 +283,8 @@ export function serve({ port = null, open = false } = {}) {
         if (ep === 'snippets') { const it = db.item(num(q.id)); return send(200, changes.threadSnippets(db.repo(it.repo), it)); }
         if (ep === 'change-comments') return send(200, changes.comments(num(q.id)));
         if (ep === 'terminals') return send(200, terminals.list());
+        if (ep === 'terminals-closed') return send(200, terminals.closedList());
+        if (ep === 'terminal-peek') return send(200, terminals.peek(q.pane, num(q.lines || 150)));
         if (ep === 'peek') return send(200, tmux.peek(num(q.id), num(q.lines || 80)));
         if (ep === 'preset') return send(200, { text: work.preset(num(q.id), q.kind, { ids: (q.ids || '').split(',').filter(Boolean).map(Number), text: q.text || '' }) });
         if (ep === 'discover') return send(200, work.discover());

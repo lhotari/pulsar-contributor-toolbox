@@ -1,8 +1,12 @@
 // Every Claude Code session running in a tmux pane (the desk's own windows and any other), read from its screen: is
 // it idle at an empty input box, and does it ask for /restart to apply an installed update. Commands such as /restart
 // and /model default are typed only into idle panes, so a draft, a running turn or an open question is never touched.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import * as db from './db.mjs';
-import { tmux } from './tmux.mjs';
+import { tmux, openElsewhere } from './tmux.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const BORDER = /^[ \t]*─{8,}/;
@@ -74,6 +78,105 @@ export function list() {
     out.push({ pane, window: win, session, target: `${session}:${index}`, name, cwd, item: tag?.startsWith(own) ? Number(tag.slice(own.length)) : null, ...s });
   }
   return out;
+}
+
+const paneId = (pane) => { if (!/^%\d+$/.test(String(pane))) throw new Error(`not a tmux pane id: ${pane}`); return String(pane); };
+
+/** Bring a pane forward in tmux: its window, the pane itself, and its session in the attached client. */
+export function show(pane) {
+  pane = paneId(pane);
+  const r = tmux(['display-message', '-p', '-t', pane, '#{session_name}\t#{window_id}'], { check: false });
+  if (!r.ok || !r.out) throw new Error(`the pane ${pane} is closed`);
+  const [session, win] = r.out.split('\t');
+  tmux(['select-window', '-t', win], { check: false });
+  tmux(['select-pane', '-t', pane], { check: false });
+  tmux(['switch-client', '-t', session], { check: false });
+  return { pane, window: win, session };
+}
+
+// The worktree shell panes the desks split beside Claude (pr-desk and other tools tag them the same way).
+const SHELL_ROLES = ['@pdk_role', '@psec_role'];
+
+/**
+ * The conversation a pane's Claude has open: Claude Code's record of the running process (sessions/<pid>.json, which
+ * follows /clear and /resume), else the --resume or --session-id it was started with. Null when neither is found.
+ */
+export function conversationOf(pane) {
+  const pid = tmux(['display-message', '-p', '-t', pane, '#{pane_pid}'], { check: false }).out;
+  if (!pid) return null;
+  const ps = spawnSync('ps', ['-eo', 'pid=,ppid=,command='], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 }).stdout || '';
+  const procs = ps.split('\n').map((l) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l)).filter(Boolean).map((m) => ({ pid: m[1], ppid: m[2], cmd: m[3] }));
+  // The pane's process and the processes below it, nearest first.
+  const tree = [pid]; for (let i = 0; i < tree.length && tree.length < 200; i++) for (const p of procs) if (p.ppid === tree[i]) tree.push(p.pid);
+  const dir = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'sessions');
+  for (const p of tree) {
+    try {
+      const j = JSON.parse(fs.readFileSync(path.join(dir, `${p}.json`), 'utf8'));
+      if (j.sessionId) return { id: j.sessionId, cwd: j.cwd || null, title: j.name || null };
+    } catch { /* not a Claude process, or no record */ }
+  }
+  for (const p of tree) {
+    const m = /\bclaude\b.*--(?:resume|session-id)[ =]([0-9a-f-]{36})\b/.exec(procs.find((x) => x.pid === p)?.cmd || '');
+    if (m) return { id: m[1], cwd: null, title: null };
+  }
+  return null;
+}
+
+// Sessions closed from Terminals, newest first, so they can be resumed.
+const CLOSED = 'terminalsClosed';
+export const closedList = () => db.J(db.meta(CLOSED), []);
+const saveClosed = (list) => db.meta(CLOSED, JSON.stringify(list.slice(0, 20)));
+export function forgetClosed(at) { saveClosed(closedList().filter((e) => e.at !== at)); }
+
+/**
+ * Resume a closed session that belongs to no desk item: claude --resume in a new tmux window in its directory. The
+ * desk's own items are resumed through their Start button instead (the server's terminal-resume does that).
+ */
+export function resume(e, { session = null } = {}) {
+  if (!e.conversation) throw new Error('the closed session\'s conversation is not known; start Claude in its directory yourself');
+  const other = openElsewhere(e.conversation);
+  if (other) throw new Error(`the conversation ${e.conversation.slice(0, 8)} is already open in another Claude process (pid ${other})`);
+  const dir = e.cwd && fs.existsSync(e.cwd) ? e.cwd : os.homedir();
+  const sess = session || (tmux(['has-session', '-t', e.session], { check: false }).ok ? e.session : null);
+  const cmd = [process.env.PDK_CLAUDE || 'claude', '--resume', e.conversation].map((s) => `'${String(s).replace(/'/g, `'\\''`)}'`).join(' ');
+  const win = tmux(['new-window', '-P', '-F', '#{window_id}', ...(sess ? ['-t', `${sess}:`] : []), '-n', e.name || 'claude', '-c', dir, cmd]).out;
+  if (sess) tmux(['switch-client', '-t', sess], { check: false });
+  forgetClosed(e.at);
+  return { window: win, resumed: e.conversation };
+}
+
+/**
+ * End the Claude session in a pane (its conversation is kept and can be resumed). The whole window goes when nothing
+ * but a tagged worktree shell is left in it. A session that is not idle (working, text typed, a question open) is
+ * closed only with force.
+ */
+export function close(pane, { force = false } = {}) {
+  pane = paneId(pane);
+  const r = tmux(['display-message', '-p', '-t', pane, '#{window_id}\t#{window_name}\t#{@pdk_item}'], { check: false });
+  if (!r.ok || !r.out) throw new Error(`the pane ${pane} is closed`);
+  const [win, name, tag] = r.out.split('\t');
+  const now = screenState(capture(pane)).state;
+  if (now !== 'idle' && !force) throw Object.assign(new Error(`the session is not idle (${now}); close it anyway?`), { code: 'NOT_IDLE' });
+  const fmt = ['#{pane_id}', ...SHELL_ROLES.map((o) => `#{${o}}`)].join('\t');
+  const others = tmux(['list-panes', '-t', win, '-F', fmt], { check: false }).out.split('\n').filter(Boolean)
+    .map((l) => l.split('\t')).filter(([id]) => id !== pane);
+  const whole = others.every(([, ...roles]) => roles.includes('shell'));
+  const conv = conversationOf(pane);
+  const own = `${db.HOME}#`;
+  const item = tag?.startsWith(own) ? Number(tag.slice(own.length)) : null;
+  const where = tmux(['display-message', '-p', '-t', pane, '#{session_name}\t#{window_index}\t#{pane_current_path}'], { check: false }).out.split('\t');
+  saveClosed([{ at: db.now(), name, session: where[0], target: `${where[0]}:${where[1]}`, cwd: conv?.cwd || where[2] || null,
+    conversation: conv?.id || null, title: conv?.title || null, item }, ...closedList()]);
+  tmux(whole ? ['kill-window', '-t', win] : ['kill-pane', '-t', pane]);
+  if (item) db.event(item, `closed the Claude session in tmux (${whole ? `window ${name}` : `pane ${pane}`}) from Terminals`);
+  return { pane, window: win, closed: whole ? 'window' : 'pane', state: now };
+}
+
+/** What a pane shows, with some scrollback. */
+export function peek(pane, lines = 150) {
+  pane = paneId(pane);
+  const r = tmux(['capture-pane', '-p', '-J', '-t', pane, '-S', `-${Number(lines) || 150}`], { check: false });
+  return r.ok ? { alive: true, text: r.out } : { alive: false, text: '' };
 }
 
 /**

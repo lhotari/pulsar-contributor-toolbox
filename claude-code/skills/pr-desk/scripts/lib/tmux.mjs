@@ -113,7 +113,7 @@ function openPids(sid) {
   return (r.stdout || '').split('\n').filter((l) => /\bclaude\b/.test(l) && new RegExp(`--(resume|session-id)[ =]${sid}\\b`).test(l))
     .map((l) => l.trim().split(/\s+/)[0]);
 }
-const openElsewhere = (sid) => openPids(sid)[0] || null;
+export const openElsewhere = (sid) => openPids(sid)[0] || null;
 
 /** The tmux pane a process runs in (its own or an ancestor's pane process), or null when it is not in tmux. */
 export function paneOfPid(pid) {
