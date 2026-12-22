@@ -16,6 +16,7 @@ import * as work from './work.mjs';
 import * as jobs from './jobs.mjs';
 import * as changes from './changes.mjs';
 import * as ci from './ci.mjs';
+import * as terminals from './terminals.mjs';
 import * as G from './github.mjs';
 import { addRepo } from './repos.mjs';
 
@@ -210,6 +211,8 @@ export const ACTIONS = {
   'send-prompt': async (a) => ({ state: await tmux.deliver(num(a.id), { wait: !a.now }) }),
   'close-window': (a) => { tmux.close(num(a.id)); return {}; },
   'open-editor': (a) => { const it = db.item(num(a.id)); spawn(process.env.PDK_EDITOR || 'code', [it.worktree], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref(); return {}; },
+  // Claude sessions in tmux panes: /restart after an update, /model default after a model upgrade.
+  'terminals-send': async (a) => terminals.send(a.kind, { panes: Array.isArray(a.panes) ? a.panes.map(String) : null }),
   // Settings
   repo: async (a) => {
     if (a.add) await addRepo(a.slug, { checkout: a.checkout || null });
@@ -264,6 +267,7 @@ export function serve({ port = null, open = false } = {}) {
         if (ep === 'changes') { const it = db.item(num(q.id)); return send(200, { ...changes.localDiff(db.repo(it.repo), it, q.scope || 'local'), comments: changes.comments(it.id) }); }
         if (ep === 'snippets') { const it = db.item(num(q.id)); return send(200, changes.threadSnippets(db.repo(it.repo), it)); }
         if (ep === 'change-comments') return send(200, changes.comments(num(q.id)));
+        if (ep === 'terminals') return send(200, terminals.list());
         if (ep === 'peek') return send(200, tmux.peek(num(q.id), num(q.lines || 80)));
         if (ep === 'preset') return send(200, { text: work.preset(num(q.id), q.kind, { ids: (q.ids || '').split(',').filter(Boolean).map(Number), text: q.text || '' }) });
         if (ep === 'discover') return send(200, work.discover());
@@ -275,7 +279,7 @@ export function serve({ port = null, open = false } = {}) {
       if (req.method === 'POST' && ep === 'action') {
         const a = await readBody(req); const fn = ACTIONS[a.action];
         if (!fn) return send(400, { error: `unknown action ${a.action}` });
-        const writes = ['post', 'push', 'pull', 'worktree', 'remove-worktree', 'new-work', 'register', 'open', 'send', 'ci-watch', 'ci-answer', 'ci-rerun'].includes(a.action);
+        const writes = ['terminals-send', 'post', 'push', 'pull', 'worktree', 'remove-worktree', 'new-work', 'register', 'open', 'send', 'ci-watch', 'ci-answer', 'ci-rerun'].includes(a.action);
         const key = a.id ? `i${a.id}` : a.action;
         if (writes) { if (locks.has(key)) return send(409, { error: 'another action on this item is still running' }); locks.add(key); }
         try { const r = await fn(a); dispatch(); return send(200, r ?? {}); } finally { if (writes) locks.delete(key); }

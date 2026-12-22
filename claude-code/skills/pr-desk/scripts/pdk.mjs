@@ -13,6 +13,7 @@ import * as work from './lib/work.mjs';
 import * as jobs from './lib/jobs.mjs';
 import * as changes from './lib/changes.mjs';
 import * as ci from './lib/ci.mjs';
+import * as terminals from './lib/terminals.mjs';
 import * as G from './lib/github.mjs';
 import { addRepo, slugOfClone } from './lib/repos.mjs';
 import { serve, token, DEFAULT_PORT, ACTIONS } from './lib/server.mjs';
@@ -117,6 +118,9 @@ const HELP = `pdk — pr-desk engine (my PRs, their review feedback, worktrees a
   shell <item>                             a shell pane beside Claude's, in the worktree
   send <item> --text "…"                    type a message into the item's Claude session
   peek <item> [--lines 60]
+  terminals [--restart | --model-default] [--pane %12]   Claude sessions in tmux panes and what their screens show;
+                                           types /restart into idle ones that ask for it, or /model default into
+                                           every idle one (only when I ask)
   job show|import|done|fail <job> …        for headless workers
   jobs                                     recent jobs
 
@@ -224,6 +228,12 @@ async function main() {
     }
     case 'ci': { const it = itemRef(sub); out({ ...ci.get(it.id), log: undefined }); return; }
     case 'brief': out(work.brief(itemRef(sub).id)); return;
+    case 'terminals': {
+      const kind = o.restart ? 'restart' : o['model-default'] ? 'model-default' : null;
+      if (!kind) { out(terminals.list().map(({ pane, target, name, item, state, restart }) => ({ pane, target, name, item, state, restart }))); return; }
+      if (process.env.PDK_JOB) die('refused inside a job');
+      out(await terminals.send(kind, { panes: o.pane ? String(o.pane).split(',') : null })); return;
+    }
     case 'context': out(work.repoNotes(itemRef(sub).id, { command: true }) || 'No instructions or context command for this repository.'); return;
     case 'new': {
       if (process.env.PDK_JOB) die('refused inside a job');

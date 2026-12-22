@@ -651,3 +651,69 @@ test('a conversation open in another tool\'s tmux window: the desk uses that win
     fs.rmSync(path.join(BIN, 'claude'));
   }
 });
+
+test('terminals: the screen tells an idle Claude from one that is working, has text typed or a question open', async () => {
+  const { screenState } = await import('../scripts/lib/terminals.mjs');
+  const line = '─'.repeat(40);
+  const status = '  ⏵⏵ auto mode on (shift+tab to cycle)        \x1b[38;5;114m✔ Update installed · /restart to apply\x1b[39m';
+  const screen = (above, input, st = status) => `⏺ Done.\n\n${above}\n\n${line} #27911 some-branch ─\n${input}\n${line}\n${st}\n\n\n`;
+  assert.deepEqual(screenState(screen('✻ Cooked for 3m 3s · done 10:12 AM', '❯\u00a0')), { state: 'idle', restart: true });
+  assert.deepEqual(screenState(screen('✻ Cooked for 3m', '❯ ', '  ⏵⏵ auto mode on')), { state: 'idle', restart: false });
+  // A hint drawn grey in the empty input box is not typed text.
+  assert.equal(screenState(screen('', '❯ \x1b[38;5;246mTry "fix the tests"\x1b[39m')).state, 'idle');
+  assert.equal(screenState(screen('', '❯ \x1b[2mTry "fix the tests"\x1b[22m')).state, 'idle');
+  assert.equal(screenState(screen('✻ Cooked for 3m', '❯ half a sentence')).state, 'typing');
+  assert.equal(screenState(screen('✻ Cooked for 3m', '❯ first line\n  second')).state, 'typing');
+  assert.equal(screenState(screen('✽ Booping… (28s · ↓ 2.4k tokens · thought for 11s)', '❯ ')).state, 'busy');
+  assert.equal(screenState(screen('· Compacting conversation…', '❯ ')).state, 'busy');
+  assert.equal(screenState('Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel · Enter to confirm\n').state, 'question');
+  assert.equal(screenState('$ ls\na b c\n$ ').state, 'unknown');
+});
+
+test('terminals: /restart goes only to idle sessions that ask for it, /model default to every idle one', { skip: spawnSync('tmux', ['-V']).status !== 0 && 'no tmux' }, async () => {
+  const terminals = await import('../scripts/lib/terminals.mjs');
+  const sock = `pdk-term-${process.pid}`;
+  const wrap = path.join(BIN, 'tmux-term'); fs.writeFileSync(wrap, `#!/bin/sh\nexec tmux -L ${sock} "$@"\n`, { mode: 0o755 });
+  process.env.PDK_TMUX = wrap;
+  // A stand-in Claude (a node program, as Claude Code shows in tmux): draws a screen, then logs what is typed into it.
+  const fake = path.join(TMP, 'fake-claude.mjs');
+  fs.writeFileSync(fake, `import fs from 'node:fs';
+const [above, input, st, log] = process.argv.slice(2);
+const line = '─'.repeat(40);
+process.stdout.write(['⏺ Done.', '', above, '', line, input, line, st, ''].join('\\n'));
+process.stdin.on('data', (d) => fs.appendFileSync(log, d));
+`);
+  const upd = '  ⏵⏵ auto mode on      ✔ Update installed · /restart to apply';
+  const panes = {
+    restart: ['✻ Cooked for 1s', '❯ ', upd], idle: ['✻ Cooked for 1s', '❯ ', '  ⏵⏵ auto mode on'],
+    typing: ['✻ Cooked for 1s', '❯ my draft', upd], busy: ['✽ Booping… (3s)', '❯ ', upd],
+  };
+  const logs = {};
+  try {
+    for (const [k, [above, input, st]] of Object.entries(panes)) {
+      logs[k] = path.join(TMP, `term-${k}.log`); fs.writeFileSync(logs[k], '');
+      const cmd = [process.execPath, fake, above, input, st, logs[k]].map((a) => `'${a}'`).join(' ');
+      tmux.tmux([...(k === 'restart' ? ['new-session', '-d', '-s', 'term', '-n', k, '-x', '120', '-y', '20'] : ['new-window', '-d', '-t', 'term:', '-n', k]), cmd]);
+    }
+    const ready = () => terminals.list().length === 4;
+    for (let i = 0; i < 50 && !ready(); i++) await new Promise((r) => setTimeout(r, 100));
+    const byName = Object.fromEntries(terminals.list().map((p) => [p.name, p]));
+    assert.deepEqual(Object.fromEntries(Object.entries(byName).map(([k, p]) => [k, [p.state, p.restart]])),
+      { restart: ['idle', true], idle: ['idle', false], typing: ['typing', true], busy: ['busy', true] });
+    const r = await terminals.send('restart');
+    assert.deepEqual(r.sent.map((p) => p.name), ['restart']);
+    const m = await terminals.send('model-default');
+    assert.deepEqual(m.sent.map((p) => p.name).sort(), ['idle', 'restart']);
+    await new Promise((res) => setTimeout(res, 300));
+    const got = (k) => fs.readFileSync(logs[k], 'utf8').replace(/\x1b\[20[01]~/g, '');
+    assert.equal(got('restart'), '/restart\n/model default\n');
+    assert.equal(got('idle'), '/model default\n');
+    assert.equal(got('typing'), ''); assert.equal(got('busy'), '');
+    // One pane only.
+    const one = await terminals.send('model-default', { panes: [byName.idle.pane] });
+    assert.deepEqual(one.sent.map((p) => p.name), ['idle']);
+  } finally {
+    spawnSync('tmux', ['-L', sock, 'kill-server']);
+    delete process.env.PDK_TMUX;
+  }
+});

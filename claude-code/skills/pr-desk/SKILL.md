@@ -79,6 +79,7 @@ One window per item in the tmux session from Settings (default: the attached one
 - **Shell** — splits the window with a shell in the worktree on the right (made once, tagged, then selected). Send, Peek and prompts always target Claude's pane.
 - **Send…** — free text or a preset: *address the ticked feedback in code, then draft replies*, *update the ticked reply drafts to the latest changes*, *investigate CI and fix*, *merge the latest base*, *revise the local changes per my comments on the diff*, *commit the uncommitted changes*, *push and create the PR* (pulsar-create-pr for apache/pulsar), *where does this stand*. A closed window is started first.
 - **Peek** — the Session tab shows Claude's pane live.
+- **Terminals** (page) — every Claude Code session in a tmux pane, the desk's and any other, read from its screen: idle, text in the input box, working, or a question open, and whether the status line asks for `/restart` to apply an installed update. "Restart idle sessions that need it" types `/restart` into those; "/model default in idle sessions" types `/model default` into every idle one, so they leave a pinned model after a model upgrade. Only an idle session at an empty input box is typed into, checked again just before typing; the others are left until they are idle. CLI: `pdk terminals [--restart | --model-default] [--pane %12]`. Type into terminals only when I ask.
 
 ## Answering review feedback
 

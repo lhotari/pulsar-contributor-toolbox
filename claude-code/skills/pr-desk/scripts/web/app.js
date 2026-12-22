@@ -153,6 +153,7 @@ function route() {
   if (m) return { view: 'item', id: Number(m[1]), tab: m[2] || null };
   if (hsh.startsWith('/jobs')) return { view: 'jobs' };
   if (hsh.startsWith('/activity')) return { view: 'activity' };
+  if (hsh.startsWith('/terminals')) return { view: 'terminals' };
   if (hsh.startsWith('/settings')) return { view: 'settings' };
   return { view: 'board' };
 }
@@ -176,6 +177,7 @@ async function render() {
     if (r.view === 'item') { if (r.tab) S.tab = r.tab; return await renderItem(main, r.id); }
     if (r.view === 'jobs') return await renderJobs(main);
     if (r.view === 'activity') return await renderActivity(main);
+    if (r.view === 'terminals') return await renderTerminals(main);
     if (r.view === 'settings') return await renderSettings(main);
     return await renderBoard(main);
   } catch (e) { fill(main, h('div', { class: 'empty' }, e.message)); }
@@ -889,6 +891,54 @@ async function renderActivity(main) {
   const ev = await api('events'); const body = h('div', {});
   fill(main, h('div', { class: 'pageHead' }, h('h1', {}, 'Activity')), body);
   renderEvents(body, ev);
+}
+
+// --- terminals: every Claude session in a tmux pane ---
+const TERM_STATE = {
+  idle: ['idle', 'ok', 'At an empty input box: a command can be typed in.'],
+  typing: ['text in input', 'warn', 'Something is typed in the input box: left alone so the draft is not lost.'],
+  busy: ['working', 'running', 'A turn is running: left alone.'],
+  question: ['question open', 'warn', 'A question, a permission prompt or a menu is open: left alone.'],
+  unknown: ['no input box', '', 'The screen does not show Claude\'s input box: left alone.'],
+};
+async function renderTerminals(main) {
+  const list = await api('terminals');
+  const idle = list.filter((p) => p.state === 'idle');
+  const restartable = idle.filter((p) => p.restart);
+  const waiting = list.filter((p) => p.restart && p.state !== 'idle');
+  const sendTo = async (kind, panes, btn) => {
+    const r = await run(null, () => action('terminals-send', { kind, panes }), btn).catch(() => null);
+    if (!r) return;
+    const skipped = r.skipped.length ? `; skipped ${r.skipped.length} that stopped being idle (${r.skipped.map((x) => `${x.target} ${x.why}`).join(', ')})` : '';
+    toast(`Typed ${r.command} into ${r.sent.length} session${r.sent.length === 1 ? '' : 's'}${skipped}`);
+    setTimeout(() => S.view === 'terminals' && renderTerminals(main), 1500);
+  };
+  const confirmSend = (kind, panes, what, btn) => { if (confirm(`Type ${kind === 'restart' ? '/restart' : '/model default'} into ${what}?`)) sendTo(kind, panes, btn); };
+  fill(main,
+    h('div', { class: 'pageHead' }, h('h1', {}, 'Terminals'),
+      h('span', { class: 'muted small' }, 'Claude Code sessions in tmux panes, the desk\'s and any other. A command is typed only into a session that is idle at an empty input box; each one is checked again just before typing.'),
+      h('button', { onclick: () => renderTerminals(main), class: 'ghost' }, 'Refresh')),
+    h('div', { class: 'panel' },
+      h('p', {}, `${list.length} session${list.length === 1 ? '' : 's'}, ${idle.length} idle. ${list.filter((p) => p.restart).length} ask for /restart to apply an installed update`,
+        waiting.length ? `; ${waiting.length} of them are not idle and are left until they are.` : '.'),
+      h('div', { class: 'row-actions' },
+        h('button', { disabled: !restartable.length, title: 'Types /restart into each idle session whose status line says "/restart to apply". Claude restarts and resumes the same conversation.',
+          onclick: (e) => confirmSend('restart', restartable.map((p) => p.pane), `${restartable.length} idle session(s) that ask for it`, e.target) }, `Restart idle sessions that need it (${restartable.length})`),
+        ' ',
+        h('button', { disabled: !idle.length, title: 'Types /model default into every idle session, so it uses the default model again after a model upgrade.',
+          onclick: (e) => confirmSend('model-default', idle.map((p) => p.pane), `${idle.length} idle session(s)`, e.target) }, `/model default in idle sessions (${idle.length})`))),
+    list.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Pane', 'Window', 'State', 'Update', ''].map((t) => h('th', {}, t)))),
+      h('tbody', {}, list.map((p) => {
+        const [label, cls, help] = TERM_STATE[p.state] || TERM_STATE.unknown;
+        return h('tr', { class: 'row' },
+          h('td', { class: 'small' }, `${p.target} ${p.pane}`),
+          h('td', {}, p.item ? h('a', { href: `#/item/${p.item}` }, p.name) : p.name, h('div', { class: 'small muted' }, p.cwd || '')),
+          h('td', {}, chip(label, cls, help)),
+          h('td', {}, p.restart ? chip('/restart to apply', 'warn') : ''),
+          h('td', {}, p.state === 'idle' ? [
+            p.restart ? h('button', { class: 'small', onclick: (e) => sendTo('restart', [p.pane], e.target) }, 'Restart') : null,
+            h('button', { class: 'small ghost', onclick: (e) => sendTo('model-default', [p.pane], e.target) }, '/model default')] : null));
+      }))) : h('div', { class: 'empty' }, 'No Claude sessions in tmux.'));
 }
 
 // --- settings ---
