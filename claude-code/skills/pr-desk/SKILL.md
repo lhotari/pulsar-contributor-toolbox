@@ -43,6 +43,17 @@ Derived on every sync (every 10 minutes while the server runs, and on demand), n
 - **Local work** — a worktree with no PR yet; it moves to its lane when a PR of mine for its branch appears.
 - **Parked** — snoozed (3d, 14d, until new activity: a new head or someone else's word) or parked. **Merged / closed** — the last two weeks.
 
+## Repository settings
+
+Per repository (Settings, or `node "$PDK" repo set <owner/name> …`), besides the checkout, remotes, base branch and ignored authors:
+
+- **Instructions** — my rules for Claude on that repository's PRs. They go into the brief, every prompt the desk types into a session, and the drafting jobs' prompts, and override the general rules where they differ.
+- **Context command** — a shell command, run in the worktree with `PDK_REPO`, `PDK_PR`, `PDK_PR_URL`, `PDK_BRANCH`, `PDK_BASE`, `PDK_HEAD`, `PDK_WORKTREE` and `PDK_ITEM` set, whose output (up to 24 000 characters, 30 s) adds context for one PR or piece of work: in the brief and the headless jobs' prompts; session prompts point at `node "$PDK" context <item>` instead of repeating it. A failure is shown, not hidden. Printing nothing is fine.
+
+Both live in the desk's database only. Sessions and jobs cannot change them (`repo set` refuses inside one).
+
+Several repositories can share one checkout (for example a public repository and a private one that mirrors it, each with its own remote). A worktree's branch then belongs to the repository whose upstream or push remote it pushes to or tracks, else the one whose remote has the branch, else the first by name; Register and the worktree list follow that.
+
 ## Worktrees
 
 Every PR gets a worktree in the repository's checkout. When a PR is first tracked (and whenever it has none) the desk looks for one I already work in, best match first: a worktree that has the PR branch checked out; one whose branch tracks or pushes to the PR branch; one detached or on another branch exactly at the PR head (not one merely ahead of it: a stacked PR's branch is too). Claude Code's worktrees (`.claude/worktrees/`) win ties. Otherwise "Create worktree" (or opening Claude) adds `<checkout>/.claude/worktrees/<branch>` on the local branch (created from the PR head and tracking the remote the head lives in; a lagging local branch is fast-forwarded). The desk removes only worktrees it created, never forced.
@@ -93,7 +104,7 @@ The **Changes** tab shows the worktree's diff with my comments on its lines, for
 
 ## Session and worker commands
 
-Sessions (and the user) use: `node "$PDK" brief <item>`, `feedback <item> [--ids 3,5] [--all]`, `reply <feedback-id> --body-file f [--resolve]`, `comments <item> [--all]`, `comment-done <comment-id> --note "…"`, `ci-report <item> --outcome … --summary "…"`, `ci <item>`, `show <item>`. `<item>` is `i<id>`, a PR number, or a worktree path; inside a session `$PDK_ITEM` is the default.
+Sessions (and the user) use: `node "$PDK" brief <item>`, `context <item>`, `feedback <item> [--ids 3,5] [--all]`, `reply <feedback-id> --body-file f [--resolve]`, `comments <item> [--all]`, `comment-done <comment-id> --note "…"`, `ci-report <item> --outcome … --summary "…"`, `ci <item>`, `show <item>`. `<item>` is `i<id>`, a PR number, or a worktree path; inside a session `$PDK_ITEM` is the default.
 
 A headless worker (prompt starts "You are a headless worker for the pr-desk skill"): `node "$PDK" job show <job>` (the PR, the worktree, whether it is at the PR head, each piece of feedback with its conversation), read the code at the PR head, write the job's `answers.json` as `{"answers": [{"feedbackId", "verdict", "reply", "resolve", "plan", "evidence"}], "summary"}`, `job import <job> --file …`, then `job done <job> --summary "…"` or `job fail <job> --reason "…"`. Replies are public: first person, short, specific; no tooling or review-pipeline talk; never disclose a security issue.
 

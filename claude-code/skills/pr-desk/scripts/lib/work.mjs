@@ -10,14 +10,35 @@ import { storePr, refresh } from './desk.mjs';
 import { PDK } from './tmux.mjs';
 import * as changes from './changes.mjs';
 import * as ci from './ci.mjs';
+import * as context from './context.mjs';
+
+const real = (p) => { try { return fs.realpathSync(p); } catch { return p; } };
+/** The followed repositories whose checkout is this main checkout (several can share one, e.g. a public and a private repository). */
+const reposOfCheckout = (main) => db.repos().filter((r) => r.checkout && real(r.checkout) === real(main));
+
+/**
+ * Of the repositories that share a checkout, the one a branch belongs to: the one whose upstream or push remote the
+ * branch pushes to or tracks, else one whose remote has the branch, else the first.
+ */
+export function repoOfBranch(dir, branch, candidates) {
+  if (candidates.length < 2 || !branch) return candidates[0] || null;
+  const owns = (name) => candidates.filter((r) => name && (r.upstream_remote === name || r.push_remote === name));
+  for (const k of ['pushRemote', 'remote']) {
+    const hit = owns(git.git(dir, ['config', `branch.${branch}.${k}`]).out);
+    if (hit.length === 1) return hit[0];
+  }
+  const names = [...new Set(candidates.flatMap((r) => [r.push_remote, r.upstream_remote]).filter(Boolean))];
+  const has = names.filter((n) => git.git(dir, ['rev-parse', '--verify', '-q', `refs/remotes/${n}/${branch}`]).ok);
+  const hit = [...new Set(has.flatMap(owns))];
+  return hit.length === 1 ? hit[0] : candidates[0];
+}
 
 /** Which followed repository a directory belongs to (its main checkout is the repo's checkout, or a remote matches). */
 export function repoOfDir(dir) {
   const main = git.mainCheckout(dir);
   if (!main) throw new Error(`${dir} is not a git working tree`);
-  const real = (p) => { try { return fs.realpathSync(p); } catch { return p; } };
-  const hit = db.repos().find((r) => r.checkout && real(r.checkout) === real(main));
-  if (hit) return hit;
+  const hits = reposOfCheckout(main);
+  if (hits.length) return repoOfBranch(dir, git.git(dir, ['branch', '--show-current']).out, hits);
   const slugs = git.remotes(main).map((r) => r.slug?.toLowerCase());
   const byRemote = db.repos().find((r) => slugs.includes(r.slug.toLowerCase()));
   if (byRemote) return byRemote;
@@ -75,11 +96,13 @@ export function discover() {
   const out = [];
   for (const repo of db.repos()) {
     if (!repo.checkout || !git.isGit(repo.checkout)) continue;
+    const sharing = reposOfCheckout(repo.checkout);
     // Branch prefixes of tool-made worktrees (backport runs) that are not work of mine to track.
     const ignore = repo.config.discoverIgnore || ['bpt/'];
     for (const w of git.worktrees(repo.checkout)) {
       if (!w.branch || w.prunable || w.bare || known.has(w.path) || branches.has(`${repo.slug}\t${w.branch}`) || git.BASE_BRANCH.test(w.branch) || !fs.existsSync(w.path)) continue;
       if (ignore.some((p) => w.branch.startsWith(p))) continue;
+      if (sharing.length > 1 && repoOfBranch(w.path, w.branch, sharing)?.slug !== repo.slug) continue;
       const log = git.git(w.path, ['log', '-1', '--format=%cI%x09%s']).out.split('\t');
       const dirty = git.git(w.path, ['status', '--porcelain']).out.split('\n').filter(Boolean).length;
       const conv = git.claudeConversations(w.path, 1)[0];
@@ -142,11 +165,25 @@ export function brief(id) {
     '- Replies are public: short, specific (commit, file:line), friendly; no description of tooling or review pipelines.',
     `- Scratch files go in ${db.itemDir(id)}, never in the worktree.`);
   if (!it.number) lines.push(`- When the work is ready for a PR and the user asks: push the branch to \`${git.git(it.worktree || repo.checkout, ['config', `branch.${it.branch}.pushRemote`]).out || repo.push_remote || 'the fork'}\` and create the PR${it.repo === 'apache/pulsar' ? ' with the pulsar-create-pr skill' : ''}; the desk links it on its next sync.`);
+  const own = context.section(it);
+  if (own) lines.push('', own);
   return `${lines.join('\n')}\n`;
 }
 
-/** A prompt for the session, from a preset. */
-export function preset(id, kind, { ids = [], text = '' } = {}) {
+/** The repository's instructions and context for a session prompt (the context command's output is read on demand). */
+export function repoNotes(id, { command = false } = {}) {
+  return context.section(db.item(id), { command, hint: `node ${PDK} context i${id}` });
+}
+
+/** A prompt for the session, from a preset, with the repository's own instructions (the brief has them already). */
+export function preset(id, kind, opts = {}) {
+  const body = presetText(id, kind, opts);
+  if (['new', 'adopted', 'orient'].includes(kind)) return body;
+  const own = repoNotes(id);
+  return own ? `${body}\n\n${own}` : body;
+}
+
+function presetText(id, kind, { ids = [], text = '' } = {}) {
   const it = db.item(id);
   const extra = text?.trim() ? `\n\n${text.trim()}` : '';
   if (kind === 'address') {

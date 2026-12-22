@@ -907,9 +907,14 @@ async function renderSettings(main) {
         h('label', { class: 'block' }, 'Push remote for new branches (your fork)', remoteSel('push_remote', r.push_remote)),
         h('label', { class: 'block' }, 'Default base branch', f.baseBranch = h('input', { value: r.config.baseBranch || '', placeholder: 'master' })),
         h('label', { class: 'block' }, 'Ignore comments from (bots are ignored already), comma separated', f.ignore = h('input', { value: (r.config.ignoreAuthors || []).join(', ') }))),
+      h('label', { class: 'block' }, 'Instructions for Claude on this repository\'s PRs (go into the brief, the session prompts and the drafting jobs)',
+        f.instructions = h('textarea', { rows: 5, placeholder: 'e.g. rules for PR text, where to push, what never to do', value: r.config.instructions || '' })),
+      h('label', { class: 'block' }, 'Context command (its output adds context for one PR or piece of work; it gets PDK_REPO, PDK_PR, PDK_PR_URL, PDK_BRANCH, PDK_BASE, PDK_HEAD, PDK_WORKTREE, PDK_ITEM)',
+        f.contextCommand = h('input', { value: r.config.contextCommand || '', placeholder: 'optional shell command, run in the worktree' })),
       h('div', { class: 'toolbar' },
         h('button', { class: 'primary', onclick: (e) => run('Saved', () => action('repo', { slug: r.slug, checkout: f.checkout.value, upstream_remote: f.upstream_remote.value, push_remote: f.push_remote.value, enabled: true,
-          config: { worktreeRoot: f.worktreeRoot.value.trim(), baseBranch: f.baseBranch.value.trim(), ignoreAuthors: f.ignore.value.split(',').map((s) => s.trim()).filter(Boolean) } }), e.target).then(render) }, 'Save'),
+          config: { worktreeRoot: f.worktreeRoot.value.trim(), baseBranch: f.baseBranch.value.trim(), ignoreAuthors: f.ignore.value.split(',').map((s) => s.trim()).filter(Boolean),
+            instructions: f.instructions.value.trim(), contextCommand: f.contextCommand.value.trim() } }), e.target).then(render) }, 'Save'),
         h('button', { onclick: (e) => run('Synced', () => action('sync', { repo: r.slug }), e.target).then(render) }, 'Sync now'),
         r.enabled ? h('button', { class: 'ghost', onclick: () => run('No longer followed', () => action('remove-repo', { slug: r.slug })).then(render) }, 'Stop following') : null));
   };

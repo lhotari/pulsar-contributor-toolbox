@@ -8,6 +8,7 @@ import * as db from './db.mjs';
 import { setReply, refresh, archiveInstructions } from './desk.mjs';
 import { PDK } from './tmux.mjs';
 import * as git from './git.mjs';
+import * as repoContext from './context.mjs';
 
 const ACTIVE = `('queued','running')`;
 const DENY = ['Edit', 'NotebookEdit', 'Bash(gh pr review *)', 'Bash(gh pr comment *)', 'Bash(gh pr edit *)', 'Bash(gh pr merge *)', 'Bash(gh pr close *)',
@@ -95,8 +96,10 @@ Then import the answers by piping the JSON (${FORMAT}) into the desk:
 node "$PDK" job import ${j.id} --file - <<'JSON'
 { ... }
 JSON
-and finish with: node "$PDK" job done ${j.id} --summary "<one line>" (or job fail ${j.id} --reason "...").${j.args.instructions ? `\n\nMy instructions: ${j.args.instructions}` : ''}`;
+and finish with: node "$PDK" job done ${j.id} --summary "<one line>" (or job fail ${j.id} --reason "...").${j.args.instructions ? `\n\nMy instructions: ${j.args.instructions}` : ''}${own(repoContext.section(it, { command: false, hint: `node "$PDK" context i${it.id}` }))}`;
 }
+
+const own = (s) => (s ? `\n\n${s}` : '');
 
 export function prompt(j) {
   const it = db.item(j.item_id);
@@ -111,7 +114,7 @@ Do not change any file, commit, push or post anything. Only write ${j.dir}/answe
 
 ${RULES}
 Write ${j.dir}/answers.json as ${FORMAT} and import it: node ${PDK} job import ${j.id} --file ${j.dir}/answers.json
-Then end with: node ${PDK} job done ${j.id} --summary "<one line>" (or job fail ${j.id} --reason "...").${j.args.instructions ? `\n\nMy instructions: ${j.args.instructions}` : ''}`;
+Then end with: node ${PDK} job done ${j.id} --summary "<one line>" (or job fail ${j.id} --reason "...").${j.args.instructions ? `\n\nMy instructions: ${j.args.instructions}` : ''}${own(repoContext.section(it))}`;
 }
 
 /** Store the drafted answers: a reply I wrote myself is kept (Claude's goes into the assessment as a suggestion). */

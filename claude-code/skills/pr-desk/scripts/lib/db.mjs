@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS repos (
   upstream_remote TEXT,                 -- remote that points at slug (fetch base branches from it)
   push_remote TEXT,                     -- remote new branches are pushed to (my fork); NULL: upstream_remote
   enabled INTEGER NOT NULL DEFAULT 1,
-  config TEXT NOT NULL DEFAULT '{}',    -- worktreeRoot, baseBranch, ignoreAuthors
+  config TEXT NOT NULL DEFAULT '{}',    -- worktreeRoot, baseBranch, ignoreAuthors, instructions, contextCommand
   synced_at TEXT, sync_error TEXT,
   created_at TEXT NOT NULL
 );

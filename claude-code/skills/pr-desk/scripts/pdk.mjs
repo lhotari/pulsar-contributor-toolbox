@@ -19,7 +19,7 @@ import { serve, token, DEFAULT_PORT, ACTIONS } from './lib/server.mjs';
 import { urlFor } from './lib/listen.mjs';
 
 const argv = process.argv.slice(2);
-const TEXT = new Set(['prompt', 'body', 'title', 'summary', 'reason', 'note', 'text', 'instructions', 'options']);
+const TEXT = new Set(['prompt', 'body', 'title', 'summary', 'reason', 'note', 'text', 'instructions', 'options', 'context-command']);
 function opts(list) {
   const o = { _: [] };
   for (let i = 0; i < list.length; i++) {
@@ -93,6 +93,10 @@ const HELP = `pdk — pr-desk engine (my PRs, their review feedback, worktrees a
   repo add <owner/name> [--checkout <clone>]   follow my PRs in a repository (the clone holds the worktrees)
   repo here                                add the repository of the clone you are in
   repo list
+  repo set <owner/name> [--instructions "…" | --instructions-file f] [--context-command "…"]   (empty value: remove)
+                                           my instructions for Claude on the repository's PRs, and a command whose
+                                           output adds context for one PR or piece of work (it gets PDK_REPO, PDK_PR,
+                                           PDK_PR_URL, PDK_BRANCH, PDK_BASE, PDK_HEAD, PDK_WORKTREE, PDK_ITEM)
   sync [--repo owner/name]                 fetch my PRs and their feedback from GitHub
   list [--lane answer|fix|local|waiting|approved|draft|parked|done]
   show <item>                              facts, worktree, session, feedback counts
@@ -104,6 +108,7 @@ const HELP = `pdk — pr-desk engine (my PRs, their review feedback, worktrees a
                                            a session's report on a CI round (the desk pushes / reruns / asks me)
   ci <item>                                the CI watch, Claude's latest report, an open question
   brief <item>                             what a session on the item reads first
+  context <item>                           the repository's instructions and its context command's output for the item
   new --repo R --branch B [--base master] [--title T] (--prompt "…" | --prompt-file f) [--no-open]
   register <path> [--title T] [--open new|continue]
   discover                                 worktrees of followed clones that are not on the desk
@@ -148,6 +153,17 @@ async function main() {
         out(await addRepo(slug, { checkout: process.cwd() })); return;
       }
       if (sub === 'add') { out(await addRepo(rest[0], { checkout: o.checkout || null })); return; }
+      if (sub === 'set') {
+        if (process.env.PDK_JOB || process.env.PDK_ITEM) die('refused inside a session or job: the repository settings are mine to change');
+        const r = db.repo(rest[0]);
+        const cfg = { ...r.config };
+        const ins = text(o, 'instructions');
+        if (ins !== undefined) cfg.instructions = String(ins === true ? '' : ins).trim();
+        if (o['context-command'] !== undefined) cfg.contextCommand = String(o['context-command'] === true ? '' : o['context-command']).trim();
+        for (const k of ['instructions', 'contextCommand']) if (cfg[k] === '') delete cfg[k];
+        db.run('UPDATE repos SET config = ? WHERE slug = ?', db.S(cfg), r.slug);
+        out(db.repo(r.slug)); return;
+      }
       die(`unknown: repo ${sub}`);
       return;
     }
@@ -208,6 +224,7 @@ async function main() {
     }
     case 'ci': { const it = itemRef(sub); out({ ...ci.get(it.id), log: undefined }); return; }
     case 'brief': out(work.brief(itemRef(sub).id)); return;
+    case 'context': out(work.repoNotes(itemRef(sub).id, { command: true }) || 'No instructions or context command for this repository.'); return;
     case 'new': {
       if (process.env.PDK_JOB) die('refused inside a job');
       const r = await work.newWork({ repo: o.repo, branch: o.branch, base: o.base, title: o.title, prompt: text(o, 'prompt') });

@@ -570,3 +570,51 @@ test('a thread can be resolved, and unresolved, without posting a reply', async 
   assert.deepEqual(gh().writes.at(-1), { unresolve: f.gh_id });
   await assert.rejects(desk.resolveThread(db.feedbackOf(one.id).find((x) => x.kind !== 'thread').id), /only a review thread/);
 });
+
+test('two repositories share a checkout: a branch belongs to the one its remote is; each has its own instructions and context', async () => {
+  const PRIV = path.join(TMP, 'priv.git'); spawnSync('git', ['init', '--bare', '-q', PRIV]);
+  fs.appendFileSync(process.env.GIT_CONFIG_GLOBAL, `[url "${PRIV}"]\n\tinsteadOf = https://github.com/o/r-private.git\n`);
+  sh(CO, 'remote', 'add', 'priv', 'https://github.com/o/r-private.git');
+  const priv = await addRepo('o/r-private', { checkout: CO });
+  assert.deepEqual([priv.upstream_remote, priv.push_remote], ['priv', 'priv'], 'no fork of the private repository: its own remote');
+  const wt = path.join(TMP, 'shared-fix'); sh(CO, 'worktree', 'add', '-q', '-b', 'align-checks', wt, 'master');
+  const pub = path.join(TMP, 'shared-pub'); sh(CO, 'worktree', 'add', '-q', '-b', 'pub-work', pub, 'master');
+  try {
+    // Nothing says where align-checks goes yet: the first repository. Once it is pushed to priv, it is the private one's.
+    assert.equal(work.repoOfDir(wt).slug, 'o/r');
+    sh(wt, 'push', '-q', 'priv', 'align-checks');
+    assert.equal(work.repoOfDir(wt).slug, 'o/r-private');
+    sh(CO, 'config', 'branch.pub-work.pushRemote', 'forked');
+    assert.equal(work.repoOfDir(pub).slug, 'o/r');
+    const found = work.discover().filter((d) => d.path === wt);
+    assert.deepEqual(found.map((d) => d.repo), ['o/r-private'], 'listed once, under its own repository');
+
+    const run = (...a) => spawnSync(process.execPath, [path.join(HERE, '..', 'scripts', 'pdk.mjs'), ...a], { encoding: 'utf8', env: { ...process.env, PDK_ITEM: '' } });
+    let r = run('repo', 'set', 'o/r-private', '--instructions', 'Keep PR text neutral.', '--context-command', 'echo "work on $PDK_BRANCH in $PDK_REPO"');
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(spawnSync(process.execPath, [path.join(HERE, '..', 'scripts', 'pdk.mjs'), 'repo', 'set', 'o/r-private', '--instructions', 'x'],
+      { encoding: 'utf8', env: { ...process.env, PDK_ITEM: '1' } }).status, 1, 'a session cannot change them');
+    const { id } = await work.register({ path: wt });
+    assert.equal(db.item(id).repo, 'o/r-private');
+    const brief = work.brief(id);
+    assert.match(brief, /## My instructions for o\/r-private[\s\S]*Keep PR text neutral\./);
+    assert.match(brief, /## Context for this work\n\nwork on align-checks in o\/r-private/);
+    const prompt = work.preset(id, 'commit');
+    assert.match(prompt, /Keep PR text neutral\./);
+    assert.match(prompt, new RegExp(`More context for this work: \`node .*pdk\\.mjs context i${id}\``));
+    assert.doesNotMatch(prompt, /work on align-checks/, 'the command output is read on demand, not typed in every prompt');
+    assert.match(run('context', `i${id}`).stdout, /work on align-checks in o\/r-private/);
+    // Another repository's work gets none of it; a failing command is reported, not hidden.
+    const other = await work.register({ path: pub });
+    assert.doesNotMatch(work.brief(other.id), /Keep PR text neutral|Context for this work/);
+    db.run('UPDATE repos SET config = ? WHERE slug = ?', db.S({ contextCommand: 'echo nope >&2; exit 3' }), 'o/r-private');
+    assert.match(work.brief(id), /context command failed: exit 3: nope/);
+    r = run('repo', 'set', 'o/r-private', '--context-command', '');
+    assert.deepEqual(JSON.parse(r.stdout).config, {});
+    for (const x of [id, other.id]) work.forget(x);
+  } finally {
+    db.run('DELETE FROM repos WHERE slug = ?', 'o/r-private');
+    for (const w of [wt, pub]) sh(CO, 'worktree', 'remove', '--force', w);
+    sh(CO, 'remote', 'remove', 'priv');
+  }
+});
