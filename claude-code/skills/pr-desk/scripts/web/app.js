@@ -334,11 +334,12 @@ function sessionButtons(x, v) {
   const main = $('#main'); const t = v.tmux;
   if (x.state === 'MERGED' || x.state === 'CLOSED') return null;
   const conv = t.dirConversations?.length && !t.resumable;
+  const shown = (t.alive && t.claude) || t.elsewhere;
   return [
-    h('button', { class: 'small primary', title: t.alive && t.claude ? 'Switch tmux to the Claude window' : t.resumable ? 'Resume this item\'s Claude conversation in a new tmux window' : 'Start Claude in the worktree (in a new tmux window)',
+    h('button', { class: 'small primary', title: t.elsewhere ? 'The conversation is open in another tmux window: switch to it' : shown ? 'Switch tmux to the Claude window' : t.resumable ? 'Resume this item\'s Claude conversation in a new tmux window' : 'Start Claude in the worktree (in a new tmux window)',
       onclick: (e) => run((r) => (r.started ? `Claude ${r.mode === 'resume' ? 'resumed' : r.mode === 'continue' ? 'continued' : 'started'} in tmux${r.prompt === 'not-ready' ? ' — the prompt waits: see Session' : ''}` : 'Switched tmux to the Claude window'), () => action('open', { id: x.id }), e.target).then(() => renderItem(main, x.id, { keepScroll: true })) },
-      t.alive && t.claude ? 'Show Claude' : t.resumable ? 'Resume Claude' : 'Start Claude'),
-    !(t.alive && t.claude) && (t.resumable || conv) ? h('select', { class: 'small', title: 'Other ways to start', onchange: (e) => { const m = e.target.value; e.target.value = ''; if (m) run(`Claude ${m === 'continue' ? 'continued' : 'started'}`, () => action('open', { id: x.id, mode: m })).then(() => renderItem(main, x.id, { keepScroll: true })); } },
+      shown ? 'Show Claude' : t.resumable ? 'Resume Claude' : 'Start Claude'),
+    !(t.alive && t.claude) && (t.resumable || conv) ? h('select', { class: 'small', title: 'Other ways to start', onchange: (e) => { const m = e.target.value; e.target.value = ''; if (m) run((r) => (!r.started ? 'Switched tmux to the window that has the conversation open' : `Claude ${m === 'continue' ? 'continued' : 'started'}`), () => action('open', { id: x.id, mode: m })).then(() => renderItem(main, x.id, { keepScroll: true })); } },
       h('option', { value: '' }, 'more…'), h('option', { value: 'new' }, 'new conversation'), conv || t.resumable ? h('option', { value: 'continue' }, 'continue the directory\'s latest conversation') : null) : null,
     x.worktreeFull && !x.worktreeMissing ? h('button', { class: 'small', title: 'A shell in the worktree, in a pane split beside Claude', onclick: (e) => run('Shell pane selected in tmux', () => action('shell', { id: x.id }), e.target) }, 'Shell') : null,
     h('button', { class: 'small', title: 'Type a message into the Claude session', onclick: () => openSend(x, '') }, 'Send…'),
@@ -970,7 +971,7 @@ async function renderTerminals(main) {
           h('td', { class: 'small' }, e.title || '', h('div', { class: 'muted' }, e.conversation ? e.conversation.slice(0, 8) : 'not known')),
           h('td', {},
             h('button', { class: 'small', disabled: !e.conversation && !e.item, title: 'Open the conversation again in a new tmux window',
-              onclick: (ev) => run('Resumed in a new tmux window', () => action('terminal-resume', { at: e.at }), ev.target).then(() => setTimeout(() => renderTerminals(main), 1500), () => {}) }, 'Resume'),
+              onclick: (ev) => run((r) => (r.started ? 'Resumed in a new tmux window' : 'Already open: switched to its tmux window'), () => action('terminal-resume', { at: e.at }), ev.target).then(() => setTimeout(() => renderTerminals(main), 1500), () => {}) }, 'Resume'),
             h('button', { class: 'small ghost', title: 'Remove it from this list', onclick: (ev) => run(null, () => action('terminal-forget', { at: e.at }), ev.target).then(() => renderTerminals(main), () => {}) }, 'Forget'))))))) : null);
 }
 

@@ -334,6 +334,25 @@ export function previousConversation(wt) {
   return null;
 }
 
+/**
+ * Claude Code's records of its running sessions (sessions/<pid>.json): pid → {id, cwd, title, tmux}. They name the
+ * conversation a process has open now, however it was started (--continue) and after /clear or /resume. Records of
+ * processes that are gone are left out.
+ */
+export function claudeRunning() {
+  const dir = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'sessions');
+  const out = new Map();
+  let files = []; try { files = fs.readdirSync(dir); } catch { return out; }
+  for (const f of files) {
+    const m = /^(\d+)\.json$/.exec(f); if (!m) continue;
+    try {
+      process.kill(Number(m[1]), 0);
+      const j = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+      if (j.sessionId) out.set(m[1], { id: j.sessionId, cwd: j.cwd || null, title: j.name || null, tmux: j.tmux || null });
+    } catch { /* gone, or half written */ }
+  }
+  return out;
+}
 export function claudeSessionExists(id) {
   if (!id) return false;
   const cfg = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');

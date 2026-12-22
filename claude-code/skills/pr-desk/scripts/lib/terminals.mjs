@@ -3,10 +3,10 @@
 // and /model default are typed only into idle panes, so a draft, a running turn or an open question is never touched.
 import fs from 'node:fs';
 import os from 'node:os';
-import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as db from './db.mjs';
-import { tmux, openElsewhere } from './tmux.mjs';
+import { tmux, openElsewhere, paneOfConversation } from './tmux.mjs';
+import { claudeRunning } from './git.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const BORDER = /^[ \t]*─{8,}/;
@@ -108,13 +108,8 @@ export function conversationOf(pane) {
   const procs = ps.split('\n').map((l) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l)).filter(Boolean).map((m) => ({ pid: m[1], ppid: m[2], cmd: m[3] }));
   // The pane's process and the processes below it, nearest first.
   const tree = [pid]; for (let i = 0; i < tree.length && tree.length < 200; i++) for (const p of procs) if (p.ppid === tree[i]) tree.push(p.pid);
-  const dir = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'sessions');
-  for (const p of tree) {
-    try {
-      const j = JSON.parse(fs.readFileSync(path.join(dir, `${p}.json`), 'utf8'));
-      if (j.sessionId) return { id: j.sessionId, cwd: j.cwd || null, title: j.name || null };
-    } catch { /* not a Claude process, or no record */ }
-  }
+  const running = claudeRunning();
+  for (const p of tree) if (running.has(p)) { const { id, cwd, title } = running.get(p); return { id, cwd, title }; }
   for (const p of tree) {
     const m = /\bclaude\b.*--(?:resume|session-id)[ =]([0-9a-f-]{36})\b/.exec(procs.find((x) => x.pid === p)?.cmd || '');
     if (m) return { id: m[1], cwd: null, title: null };
@@ -134,6 +129,9 @@ export function forgetClosed(at) { saveClosed(closedList().filter((e) => e.at !=
  */
 export function resume(e, { session = null } = {}) {
   if (!e.conversation) throw new Error('the closed session\'s conversation is not known; start Claude in its directory yourself');
+  // Opened again in the meantime: switch to it rather than fork the conversation.
+  const at = paneOfConversation(e.conversation);
+  if (at) { show(at.pane); forgetClosed(e.at); return { window: at.window, started: false, resumed: e.conversation }; }
   const other = openElsewhere(e.conversation);
   if (other) throw new Error(`the conversation ${e.conversation.slice(0, 8)} is already open in another Claude process (pid ${other})`);
   const dir = e.cwd && fs.existsSync(e.cwd) ? e.cwd : os.homedir();
@@ -142,7 +140,7 @@ export function resume(e, { session = null } = {}) {
   const win = tmux(['new-window', '-P', '-F', '#{window_id}', ...(sess ? ['-t', `${sess}:`] : []), '-n', e.name || 'claude', '-c', dir, cmd]).out;
   if (sess) tmux(['switch-client', '-t', sess], { check: false });
   forgetClosed(e.at);
-  return { window: win, resumed: e.conversation };
+  return { window: win, started: true, resumed: e.conversation };
 }
 
 /**

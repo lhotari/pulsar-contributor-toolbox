@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as db from './db.mjs';
-import { claudeSessionExists, claudeConversations } from './git.mjs';
+import { claudeSessionExists, claudeConversations, claudeRunning } from './git.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const SYSTEM_PROMPT = path.resolve(HERE, '..', '..', 'references', 'session-system-prompt.md');
@@ -105,15 +105,23 @@ const windowName = (it) => `${db.short(it)}-${it.branch || 'work'}`.replace(/[^\
  * item's conversation), continue (the most recent conversation Claude Code has for the directory, e.g. a worktree
  * registered after working in it).
  */
-/** A running claude process that has this conversation open (resuming it twice would fork it). */
+/**
+ * The running claude processes that have this conversation open (resuming it twice would fork it): by Claude Code's
+ * record of each process, else by the id on its command line (which is missing with --continue, and old after /clear).
+ */
 function openPids(sid) {
   if (!sid) return [];
   // Command lines can be long (whole scripts): the default 1 MB would cut the listing short.
   const r = spawnSync('ps', ['-eo', 'pid=,command='], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
-  return (r.stdout || '').split('\n').filter((l) => /\bclaude\b/.test(l) && new RegExp(`--(resume|session-id)[ =]${sid}\\b`).test(l))
-    .map((l) => l.trim().split(/\s+/)[0]);
+  const running = claudeRunning(); const named = new RegExp(`--(resume|session-id)[ =]${sid}\\b`);
+  return (r.stdout || '').split('\n').filter((l) => /\bclaude\b/.test(l)).map((l) => [l.trim().split(/\s+/)[0], l])
+    .filter(([pid, l]) => (running.has(pid) ? running.get(pid).id === sid : named.test(l))).map(([pid]) => pid);
 }
 export const openElsewhere = (sid) => openPids(sid)[0] || null;
+/** Whether a Claude in some tmux window has the conversation open, by Claude Code's records only (cheap, for views). */
+export const openInTmux = (sid, running = claudeRunning()) => !!sid && [...running.values()].some((x) => x.id === sid && x.tmux);
+/** The tmux pane that has the conversation open, or null. */
+export const paneOfConversation = (sid) => openPids(sid).map(paneOfPid).find(Boolean) || null;
 
 /** The tmux pane a process runs in (its own or an ancestor's pane process), or null when it is not in tmux. */
 export function paneOfPid(pid) {
@@ -130,15 +138,16 @@ export function paneOfPid(pid) {
  * When the item's conversation is open in a Claude that runs in another tmux window (one another tool started), use
  * that window as the item's: tag it and Claude's pane, mark it shared so the desk never closes it. Null otherwise.
  */
-export function adoptOpenWindow(it) {
+export function adoptOpenWindow(it, sid = it.claude_session) {
   // Every process naming the conversation (a tmux server started with it on its command line names it too).
-  const at = openPids(it.claude_session).map(paneOfPid).find(Boolean);
+  const at = paneOfConversation(sid);
   if (!at) return null;
   tagWindow(at.window, it.id);
   tmux(['set-option', '-w', '-t', at.window, SHARED, '1']);
   tmux(['set-option', '-p', '-t', at.pane, ROLE, CLAUDE]);
-  db.update('items', it.id, { tmux_session: at.session, tmux_window: at.window, updated_at: db.now() });
-  db.event(it.id, `The conversation ${String(it.claude_session).slice(0, 8)} is open in tmux window ${at.window} (${at.session}); the desk uses that window and leaves it open when done`);
+  db.update('items', it.id, { tmux_session: at.session, tmux_window: at.window, updated_at: db.now(),
+    ...(sid === it.claude_session ? {} : { claude_session: sid, claude_cwd: null }) });
+  db.event(it.id, `The conversation ${String(sid).slice(0, 8)} is open in tmux window ${at.window} (${at.session}); the desk uses that window and leaves it open when done`);
   return at.window;
 }
 
@@ -148,13 +157,20 @@ export function launch(it, { mode = 'new', model = null } = {}) {
   // No --add-dir: an added directory makes Claude ask a trust question on every start, which blocks the initial prompt.
   const claude = [process.env.PDK_CLAUDE || 'claude'];
   let conv = null;
+  const notOpen = (sid) => {
+    const other = openElsewhere(sid);
+    if (other) throw new Error(`the conversation ${sid.slice(0, 8)} is open in another Claude process (pid ${other}); close it there first, or start a new conversation`);
+  };
   if (mode === 'resume') {
     if (!claudeSessionExists(it.claude_session)) throw new Error('the earlier conversation was not found');
-    const other = openElsewhere(it.claude_session);
-    if (other) throw new Error(`the conversation ${it.claude_session.slice(0, 8)} is open in another Claude process (pid ${other}); close it there first, or start a new conversation`);
+    notOpen(it.claude_session);
     claude.push('--resume', it.claude_session); conv = it.claude_session;
   }
-  else if (mode === 'continue') { claude.push('--continue'); conv = claudeConversations(it.worktree, 1)[0]?.id || null; }
+  else if (mode === 'continue') {
+    // By its id rather than --continue, so it is the conversation that was checked.
+    conv = claudeConversations(it.worktree, 1)[0]?.id || null;
+    if (conv) { notOpen(conv); claude.push('--resume', conv); } else claude.push('--continue');
+  }
   else { conv = crypto.randomUUID(); claude.push('--session-id', conv); }
   claude.push('--name', `${db.short(it)} ${it.branch || ''}`.trim());
   // A conversation that lives elsewhere (the session whose subagent made the worktree) resumes in its own directory,
@@ -213,7 +229,8 @@ export async function open(id, { mode = null, prompt = null, model = null, backg
   }
   const chosen = mode || (claudeSessionExists(it.claude_session) ? 'resume' : 'new');
   // The conversation is open in another tool's tmux window: use that window rather than fork the conversation.
-  const shared = chosen === 'resume' ? adoptOpenWindow(it) : null;
+  const wanted = chosen === 'resume' ? it.claude_session : chosen === 'continue' ? claudeConversations(it.worktree, 1)[0]?.id : null;
+  const shared = wanted ? adoptOpenWindow(it, wanted) : null;
   if (shared) {
     focus(shared, db.item(id).tmux_session);
     if (!prompt) return { window: shared, started: false, shared: true };
@@ -298,6 +315,7 @@ export function close(id) {
 export function info(it) {
   const alive = windowAlive(it.tmux_window, it.id);
   return { alive, claude: alive ? !!claudePane(it.tmux_window) : false, shared: alive ? isShared(it.tmux_window) : false, session: it.tmux_session, window: it.tmux_window,
+    elsewhere: !(alive && claudePane(it.tmux_window)) && openInTmux(it.claude_session),
     conversation: it.claude_session, resumable: claudeSessionExists(it.claude_session), promptState: it.prompt_state,
     dirConversations: it.worktree ? claudeConversations(it.worktree, 3) : [] };
 }

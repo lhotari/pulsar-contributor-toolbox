@@ -645,6 +645,33 @@ test('a conversation open in another tool\'s tmux window: the desk uses that win
     assert.ok(tmux.tmux(['list-windows', '-a', '-F', '#{window_id}']).out.split('\n').includes(win), 'the other tool\'s window stays open');
     assert.equal(tmux.windowAlive(win, id), false, 'and is no longer the item\'s');
     db.run('DELETE FROM items WHERE id = ?', id);
+
+    // "Continue the directory's latest conversation" when that one is open: its window is used, not a second Claude.
+    // It was started with --continue, so only Claude's record of the process names the conversation.
+    const wt = path.join(TMP, 'continue-wt'); fs.mkdirSync(wt);
+    const latest = '99999999-8888-7777-6666-000000000001';
+    const proj = git.claudeProjectDir(wt); fs.mkdirSync(proj, { recursive: true }); fs.writeFileSync(path.join(proj, `${latest}.jsonl`), '{}\n');
+    const win2 = tmux.tmux(['new-window', '-d', '-P', '-F', '#{window_id}', '-t', 'other:', `sh -c 'claude --continue; true'`]).out;
+    const pane2 = tmux.tmux(['list-panes', '-t', win2, '-F', '#{pane_id}']).out;
+    const claudePid = () => spawnSync('ps', ['-eo', 'pid=,command='], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 }).stdout.split('\n')
+      .filter((l) => /claude --continue$/.test(l.trim())).map((l) => l.trim().split(/\s+/)[0]).find((p) => tmux.paneOfPid(p)?.window === win2);
+    for (let i = 0; i < 50 && !claudePid(); i++) await new Promise((r) => setTimeout(r, 100));
+    const cpid = claudePid(); assert.ok(cpid, 'the stand-in runs');
+    const rec = path.join(cfg, 'sessions', `${cpid}.json`); fs.mkdirSync(path.dirname(rec), { recursive: true });
+    const record = (s) => fs.writeFileSync(rec, JSON.stringify({ pid: Number(cpid), sessionId: s, cwd: wt, tmux: `0:${win2}.${pane2}` }));
+    record(latest);
+    const r2 = db.run(`INSERT INTO items (repo, title, state, branch, worktree, claude_session, created_at, updated_at) VALUES ('o/r','y','LOCAL','shared-y',?,?,?,?)`, wt, latest, db.now(), db.now());
+    const id2 = Number(r2.lastInsertRowid);
+    assert.equal(tmux.info(db.item(id2)).elsewhere, true, 'the item page offers Show, not Resume');
+    const count = () => tmux.tmux(['list-windows', '-a', '-F', '#{window_id}']).out.split('\n').length;
+    const before = count();
+    const cont = await tmux.open(id2, { mode: 'continue' });
+    assert.deepEqual([cont.window, cont.started, count()], [win2, false, before]);
+    assert.equal(tmux.info(db.item(id2)).elsewhere, false, 'it is the item\'s own window now');
+    // After /clear the record names another conversation: the old id is free again, whatever the command line says.
+    record('99999999-8888-7777-6666-000000000002');
+    assert.equal(tmux.openElsewhere(latest), null);
+    db.run('DELETE FROM items WHERE id = ?', id2);
   } finally {
     spawnSync('tmux', ['-L', sock, 'kill-server']);
     delete process.env.PDK_TMUX; delete process.env.CLAUDE_CONFIG_DIR;

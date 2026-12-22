@@ -40,11 +40,14 @@ function state() {
   };
 }
 
+// Read once for a whole board: Claude's records of its running sessions.
+let running = { at: 0, map: null };
+const runningNow = () => { if (Date.now() - running.at > 1000) running = { at: Date.now(), map: git.claudeRunning() }; return running.map; };
 function row(x) {
   const it = { ...x, facts: db.J(x.facts, {}), hold_mark: db.J(x.hold_mark) };
   const fb = db.all(`SELECT needs, reply IS NOT NULL AND posted_at IS NULL AS drafted FROM feedback WHERE item_id = ? AND gone = 0`, it.id);
   const job = jobs.activeJob(it.id);
-  const alive = tmux.windowAlive(it.tmux_window, it.id);
+  const alive = tmux.windowAlive(it.tmux_window, it.id) || tmux.openInTmux(it.claude_session, runningNow());
   return { id: it.id, repo: it.repo, number: it.number, title: it.title, url: it.url, state: it.state, draft: !!it.draft, branch: it.branch, base: it.base_ref,
     lane: it.lane, ci: it.ci, failing: (it.facts.checks?.failing || []).map((c) => c.name), pending: it.facts.checks?.pending || 0,
     review: it.review_decision, mergeable: it.mergeable, reviewers: it.facts.reviewers || [], requested: it.facts.requested || [],
@@ -180,7 +183,8 @@ export const ACTIONS = {
     const alive = tmux.windowAlive(it.tmux_window, it.id);
     // A new conversation starts oriented (the brief, where the work stands); an adopted one first learns it is the
     // desk's session for this PR. The asked prompt follows.
-    const intro = alive ? null : mode === 'new' ? 'orient' : mode === 'resume' && it.claude_mode === 'adopted' ? 'adopted' : null;
+    // Only showing a conversation that is open in another window types nothing into it.
+    const intro = alive || (!prompt && mode === 'resume' && tmux.openInTmux(it.claude_session)) ? null : mode === 'new' ? 'orient' : mode === 'resume' && it.claude_mode === 'adopted' ? 'adopted' : null;
     const first = [intro && (!prompt || intro === 'adopted') ? work.preset(id, intro) : null, prompt].filter(Boolean).join('\n\n---\n\n') || null;
     return tmux.open(id, { mode, prompt: first, background: !a.wait });
   },
