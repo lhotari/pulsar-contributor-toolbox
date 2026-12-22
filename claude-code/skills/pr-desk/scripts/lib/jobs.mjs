@@ -88,15 +88,15 @@ const FORMAT = '{"answers": [{"feedbackId", "verdict", "reply", "resolve", "plan
 export function sessionPrompt(j) {
   const it = db.item(j.item_id);
   return `Draft my answers to review feedback on ${db.label(it)} (pr-desk job ${j.id}). You know this work — the changes made in this worktree and why — so answer from that and from the code as it is now.
-Feedback with each conversation: node "$PDK" feedback i${it.id} --ids ${j.args.ids.join(',')} (JSON: node "$PDK" job show ${j.id}).
+Feedback with each conversation: node ${PDK} feedback i${it.id} --ids ${j.args.ids.join(',')} (JSON: node ${PDK} job show ${j.id}).
 For this step do not change files, commit, push or post anything (I review the drafts in the desk and post them; code changes come separately). If a fix is committed here but not pushed yet, say so in its evidence.
 
 ${RULES}
 Then import the answers by piping the JSON (${FORMAT}) into the desk:
-node "$PDK" job import ${j.id} --file - <<'JSON'
+node ${PDK} job import ${j.id} --file - <<'JSON'
 { ... }
 JSON
-and finish with: node "$PDK" job done ${j.id} --summary "<one line>" (or job fail ${j.id} --reason "...").${j.args.instructions ? `\n\nMy instructions: ${j.args.instructions}` : ''}${own(repoContext.section(it, { command: false, hint: `node "$PDK" context i${it.id}` }))}`;
+and finish with: node ${PDK} job done ${j.id} --summary "<one line>" (or job fail ${j.id} --reason "...").${j.args.instructions ? `\n\nMy instructions: ${j.args.instructions}` : ''}${own(repoContext.section(it, { command: false, hint: `node ${PDK} context i${it.id}` }))}`;
 }
 
 const own = (s) => (s ? `\n\n${s}` : '');

@@ -53,6 +53,9 @@ export function windowAlive(win, id) {
   return r.ok && r.out.split('\n').includes(`${win}\t${tagOf(id)}`);
 }
 const tagWindow = (win, id) => tmux(['set-option', '-w', '-t', win, ITEM, tagOf(id)]);
+// A window another tool started, whose Claude has the item's conversation open: the desk uses it but never closes it.
+const SHARED = '@pdk_shared';
+const isShared = (win) => tmux(['show-options', '-w', '-v', '-t', win, SHARED], { check: false }).out === '1';
 function panes(win) {
   const r = tmux(['list-panes', '-t', win, '-F', `#{pane_id}\t#{${ROLE}}`], { check: false });
   return r.ok ? r.out.split('\n').filter(Boolean).map((l) => { const [id, role] = l.split('\t'); return { id, role: role || '' }; }) : [];
@@ -103,10 +106,40 @@ const windowName = (it) => `${db.short(it)}-${it.branch || 'work'}`.replace(/[^\
  * registered after working in it).
  */
 /** A running claude process that has this conversation open (resuming it twice would fork it). */
-function openElsewhere(sid) {
-  const r = spawnSync('ps', ['-eo', 'pid=,command='], { encoding: 'utf8' });
-  const line = (r.stdout || '').split('\n').find((l) => /\bclaude\b/.test(l) && new RegExp(`--(resume|session-id)[ =]${sid}\\b`).test(l));
-  return line ? line.trim().split(/\s+/)[0] : null;
+function openPids(sid) {
+  if (!sid) return [];
+  // Command lines can be long (whole scripts): the default 1 MB would cut the listing short.
+  const r = spawnSync('ps', ['-eo', 'pid=,command='], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+  return (r.stdout || '').split('\n').filter((l) => /\bclaude\b/.test(l) && new RegExp(`--(resume|session-id)[ =]${sid}\\b`).test(l))
+    .map((l) => l.trim().split(/\s+/)[0]);
+}
+const openElsewhere = (sid) => openPids(sid)[0] || null;
+
+/** The tmux pane a process runs in (its own or an ancestor's pane process), or null when it is not in tmux. */
+export function paneOfPid(pid) {
+  const r = tmux(['list-panes', '-a', '-F', '#{pane_pid}\t#{pane_id}\t#{window_id}\t#{session_name}'], { check: false });
+  if (!r.ok) return null;
+  const panes = new Map(r.out.split('\n').filter(Boolean).map((l) => { const [ppid, pane, win, sess] = l.split('\t'); return [ppid, { pane, window: win, session: sess }]; }));
+  const parent = new Map((spawnSync('ps', ['-eo', 'pid=,ppid='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).stdout || '').split('\n')
+    .map((l) => l.trim().split(/\s+/)).filter((x) => x.length === 2).map(([a, b]) => [a, b]));
+  for (let p = String(pid), n = 0; p && p !== '0' && p !== '1' && n < 50; p = parent.get(p), n++) if (panes.has(p)) return panes.get(p);
+  return null;
+}
+
+/**
+ * When the item's conversation is open in a Claude that runs in another tmux window (one another tool started), use
+ * that window as the item's: tag it and Claude's pane, mark it shared so the desk never closes it. Null otherwise.
+ */
+export function adoptOpenWindow(it) {
+  // Every process naming the conversation (a tmux server started with it on its command line names it too).
+  const at = openPids(it.claude_session).map(paneOfPid).find(Boolean);
+  if (!at) return null;
+  tagWindow(at.window, it.id);
+  tmux(['set-option', '-w', '-t', at.window, SHARED, '1']);
+  tmux(['set-option', '-p', '-t', at.pane, ROLE, CLAUDE]);
+  db.update('items', it.id, { tmux_session: at.session, tmux_window: at.window, updated_at: db.now() });
+  db.event(it.id, `The conversation ${String(it.claude_session).slice(0, 8)} is open in tmux window ${at.window} (${at.session}); the desk uses that window and leaves it open when done`);
+  return at.window;
 }
 
 export function launch(it, { mode = 'new', model = null } = {}) {
@@ -179,6 +212,16 @@ export async function open(id, { mode = null, prompt = null, model = null, backg
     return { window: it.tmux_window, started: false };
   }
   const chosen = mode || (claudeSessionExists(it.claude_session) ? 'resume' : 'new');
+  // The conversation is open in another tool's tmux window: use that window rather than fork the conversation.
+  const shared = chosen === 'resume' ? adoptOpenWindow(it) : null;
+  if (shared) {
+    focus(shared, db.item(id).tmux_session);
+    if (!prompt) return { window: shared, started: false, shared: true };
+    fs.writeFileSync(path.join(db.itemDir(id), 'prompt.md'), `${prompt.trim()}\n`);
+    db.update('items', id, { prompt_state: 'waiting' });
+    if (background) { deliver(id).catch((e) => db.event(id, `sending the prompt failed: ${e.message}`, { level: 'error' })); return { window: shared, started: false, shared: true, prompt: 'waiting' }; }
+    return { window: shared, started: false, shared: true, prompt: await deliver(id) };
+  }
   if (prompt) fs.writeFileSync(path.join(db.itemDir(id), 'prompt.md'), `${prompt.trim()}\n`);
   const win = launch(it, { mode: chosen, model: model || db.setting('sessionModel') || null });
   it = db.item(id);
@@ -242,13 +285,19 @@ export function peek(id, lines = 80) {
 
 export function close(id) {
   const it = db.item(id);
-  if (windowAlive(it.tmux_window, it.id)) tmux(['kill-window', '-t', it.tmux_window], { check: false });
+  if (windowAlive(it.tmux_window, it.id)) {
+    if (isShared(it.tmux_window)) {
+      // Another tool's window: only let go of it.
+      for (const o of [ITEM, SHARED]) tmux(['set-option', '-w', '-u', '-t', it.tmux_window, o], { check: false });
+      db.event(id, `Let go of the shared tmux window ${it.tmux_window} (left open)`);
+    } else tmux(['kill-window', '-t', it.tmux_window], { check: false });
+  }
   db.update('items', id, { tmux_window: null });
 }
 
 export function info(it) {
   const alive = windowAlive(it.tmux_window, it.id);
-  return { alive, claude: alive ? !!claudePane(it.tmux_window) : false, session: it.tmux_session, window: it.tmux_window,
+  return { alive, claude: alive ? !!claudePane(it.tmux_window) : false, shared: alive ? isShared(it.tmux_window) : false, session: it.tmux_session, window: it.tmux_window,
     conversation: it.claude_session, resumable: claudeSessionExists(it.claude_session), promptState: it.prompt_state,
     dirConversations: it.worktree ? claudeConversations(it.worktree, 3) : [] };
 }

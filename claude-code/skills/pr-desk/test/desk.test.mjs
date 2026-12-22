@@ -618,3 +618,36 @@ test('two repositories share a checkout: a branch belongs to the one its remote 
     sh(CO, 'remote', 'remove', 'priv');
   }
 });
+
+test('a conversation open in another tool\'s tmux window: the desk uses that window, and leaves it open when done', { skip: spawnSync('tmux', ['-V']).status !== 0 && 'no tmux' }, async () => {
+  const sock = `pdk-test-${process.pid}`;
+  const wrap = path.join(BIN, 'tmux-test'); fs.writeFileSync(wrap, `#!/bin/sh\nexec tmux -L ${sock} "$@"\n`, { mode: 0o755 });
+  process.env.PDK_TMUX = wrap;
+  // A stand-in for the other tool's Claude, with the conversation open.
+  fs.writeFileSync(path.join(BIN, 'claude'), '#!/bin/sh\nsleep 600\n', { mode: 0o755 });
+  const sid = '99999999-8888-7777-6666-555555555555';
+  const cfg = path.join(TMP, 'claude-config-shared'); process.env.CLAUDE_CONFIG_DIR = cfg;
+  fs.mkdirSync(path.join(cfg, 'projects', 'x'), { recursive: true }); fs.writeFileSync(path.join(cfg, 'projects', 'x', `${sid}.jsonl`), '{}\n');
+  try {
+    tmux.tmux(['new-session', '-d', '-s', 'other', '-x', '120', '-y', '30', `sh -c 'claude --resume ${sid}; true'`]);
+    const win = tmux.tmux(['list-windows', '-t', 'other', '-F', '#{window_id}']).out;
+    // The stand-in's sleep runs below the pane's shell: found through its parents once it has started.
+    const inPane = () => spawnSync('pgrep', ['-f', `^sleep 6[0]0$`], { encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean).some((p) => tmux.paneOfPid(p)?.window === win);
+    for (let i = 0; i < 50 && !inPane(); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.ok(inPane(), 'a process deep in the pane is found through its parents');
+    const r = db.run(`INSERT INTO items (repo, title, state, branch, worktree, claude_session, created_at, updated_at) VALUES ('o/r','x','LOCAL','shared-x',?,?,?,?)`, CO, sid, db.now(), db.now());
+    const id = Number(r.lastInsertRowid);
+    const opened = await tmux.open(id, {});
+    assert.deepEqual([opened.window, opened.shared, opened.started], [win, true, false]);
+    assert.equal(tmux.info(db.item(id)).shared, true);
+    assert.ok(tmux.claudePane(win), 'its pane is tagged as Claude\'s');
+    tmux.close(id);
+    assert.ok(tmux.tmux(['list-windows', '-a', '-F', '#{window_id}']).out.split('\n').includes(win), 'the other tool\'s window stays open');
+    assert.equal(tmux.windowAlive(win, id), false, 'and is no longer the item\'s');
+    db.run('DELETE FROM items WHERE id = ?', id);
+  } finally {
+    spawnSync('tmux', ['-L', sock, 'kill-server']);
+    delete process.env.PDK_TMUX; delete process.env.CLAUDE_CONFIG_DIR;
+    fs.rmSync(path.join(BIN, 'claude'));
+  }
+});
