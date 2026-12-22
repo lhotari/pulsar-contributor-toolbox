@@ -37,7 +37,7 @@ after(() => {
  * Write a transcript whose records carry `outputPerRecord` output tokens each,
  * spread evenly over the last `spanMs`.
  */
-function writeTranscript(name, { records = 10, outputPerRecord = 1000, spanMs = DAY, model = 'claude-opus-5', now = Date.now() }) {
+function writeTranscript(name, { records = 10, outputPerRecord = 1000, spanMs = DAY, model = 'claude-opus-5-6', now = Date.now() }) {
   const lines = [];
   for (let i = 0; i < records; i++) {
     const ts = new Date(now - (spanMs * i) / Math.max(1, records)).toISOString();
@@ -122,7 +122,7 @@ test('without a budget, being busy alone cannot force the top tier', async () =>
 test('only Claude spend counts — Codex is a separate quota', async () => {
   clear();
   const now = Date.now();
-  writeTranscript('claude', { records: 10, outputPerRecord: 1000, spanMs: HOUR, now, model: 'claude-opus-5' });
+  writeTranscript('claude', { records: 10, outputPerRecord: 1000, spanMs: HOUR, now, model: 'claude-opus-5-6' });
   writeTranscript('other', { records: 500, outputPerRecord: 100_000, spanMs: HOUR, now, model: 'gpt-6.2-astra' });
 
   const { report } = await load();
@@ -137,8 +137,8 @@ test('output tokens dominate the weighting, cache reads barely register', async 
   const now = Date.now();
   const p = path.join(PROJECTS, 'w.jsonl');
   fs.writeFileSync(p, [
-    JSON.stringify({ timestamp: new Date(now - 60_000).toISOString(), message: { model: 'claude-opus-5', usage: { output_tokens: 1000 } } }),
-    JSON.stringify({ timestamp: new Date(now - 60_000).toISOString(), message: { model: 'claude-opus-5', usage: { cache_read_input_tokens: 1000 } } }),
+    JSON.stringify({ timestamp: new Date(now - 60_000).toISOString(), message: { model: 'claude-opus-5-6', usage: { output_tokens: 1000 } } }),
+    JSON.stringify({ timestamp: new Date(now - 60_000).toISOString(), message: { model: 'claude-opus-5-6', usage: { cache_read_input_tokens: 1000 } } }),
   ].join('\n'));
 
   const { collect } = await load();

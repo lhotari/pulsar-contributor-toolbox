@@ -113,7 +113,7 @@ const VERDICT_SCHEMA = {
 
 // Model profile (SKILL.md "Model policy"). Roles: lookup (very trivial), task (focused review), taskHard (difficult
 // focused review), brain (concurrency, disputed premises, contrarian), core (the core-change lens), verify.
-// Sonnet 5.5 ('sonnet') for quick work (lookup, task); Opus 5.5 ('opus') for thoughtful work; effort tunes cost.
+// Sonnet 5.6 ('sonnet') for quick work (lookup, task); Opus 5.6 ('opus') for thoughtful work; effort tunes cost.
 const PROFILES = {
   normal: {
     lookup:   { model: 'sonnet', effort: 'medium' },

@@ -67,7 +67,7 @@ session (`bpt job claim`). Design notes: [references/design.md](skills/pulsar-ba
   diff, stage the review as a pending GitHub review (and keep adding comments on GitHub), then submit with the verdict
   you choose. **Only your click in the UI posts** — which keeps a human accountable for every review, as the
   [ASF Generative Tooling guidance](https://www.apache.org/legal/generative-tooling.html) requires.
-* [`pr-review`](skills/pr-review/) — reviews one PR. Claude Opus 5.5 and Codex
+* [`pr-review`](skills/pr-review/) — reviews one PR. Claude Opus 5.6 and Codex
   `gpt-6.2-astra` review independently, the main session synthesizes, both
   cross-validate the result, and a short Fable 5.2 check reads the finished
   review when the budget allows. Terminal output only; it never posts to GitHub.
