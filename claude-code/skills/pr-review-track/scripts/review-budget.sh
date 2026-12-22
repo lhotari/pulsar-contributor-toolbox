@@ -184,11 +184,11 @@ codex_plan() {
     # First scans always use Sol high; constrained budgets keep follow-up there too.
     | { model: "gpt-6.2-sol", effort: "high" } as $firstScan
     | (if $budget == "critical" or $budget == "tight" then $firstScan
-       elif $budget == "normal" then { model: "gpt-6.2-astra", effort: "high" }
-       else { model: "gpt-6.2-astra", effort: "xhigh" } end) as $thoughtful
+       elif $budget == "normal" then { model: "gpt-6.3-astra", effort: "high" }
+       else { model: "gpt-6.3-astra", effort: "xhigh" } end) as $thoughtful
 
     # Re-reviews have a separate ceiling, including their final validation.
-    | (if $budget == "rich" then { model: "gpt-6.2-astra", effort: "medium" }
+    | (if $budget == "rich" then { model: "gpt-6.3-astra", effort: "medium" }
        elif $budget == "normal" then { model: "gpt-6.2-sol", effort: "xhigh" }
        else $firstScan end) as $reReview
 

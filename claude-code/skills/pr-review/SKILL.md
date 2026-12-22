@@ -81,7 +81,7 @@ final source checks. Two more facts shape it:
 **Models.** Honor an explicit user model request before these defaults. Claude
 subagents doing review judgment (reviewers, validators) run on **Opus 5.6**
 (`opus`); quick work runs on **Sonnet 5.6** (`sonnet`). Codex first scans use **`gpt-6.2-sol`
-at `high` effort** at every tier. For initial reviews, deeper validation uses `gpt-6.2-astra` at `high`
+at `high` effort** at every tier. For initial reviews, deeper validation uses `gpt-6.3-astra` at `high`
 effort (`xhigh` with a rich Codex budget); when budget is tight or critical,
 use `gpt-6.2-sol` at `high` for all review judgment. Follow model/effort pairs
 supplied by `pr-review-track`, with its `firstScan` pair for initial scans.
@@ -101,7 +101,7 @@ adjudication instead of the initial-review deeper-validation defaults:
 
 | Codex budget | Re-review follow-up and final adjudication |
 |---|---|
-| `rich` | `gpt-6.2-astra` at `medium` |
+| `rich` | `gpt-6.3-astra` at `medium` |
 | `normal` | `gpt-6.2-sol` at `xhigh` |
 | `tight` / `critical` | `gpt-6.2-sol` at `high` |
 | unavailable / not supplied | `gpt-6.2-sol` at `high` |

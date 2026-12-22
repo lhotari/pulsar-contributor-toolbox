@@ -147,8 +147,8 @@ Codex call may spend — which the script prints ready to paste:
 
 | `codex budget:` | first scan | initial-review follow-up / validation | re-review follow-up / final validation | simple work |
 |---|---|---|---|---|
-| `rich` | `gpt-6.2-sol --effort high` | `gpt-6.2-astra --effort xhigh` | `gpt-6.2-astra --effort medium` | `gpt-6.2-sol --effort low` |
-| `normal` | `gpt-6.2-sol --effort high` | `gpt-6.2-astra --effort high` | `gpt-6.2-sol --effort xhigh` | `gpt-6.2-sol --effort low` |
+| `rich` | `gpt-6.2-sol --effort high` | `gpt-6.3-astra --effort xhigh` | `gpt-6.3-astra --effort medium` | `gpt-6.2-sol --effort low` |
+| `normal` | `gpt-6.2-sol --effort high` | `gpt-6.3-astra --effort high` | `gpt-6.2-sol --effort xhigh` | `gpt-6.2-sol --effort low` |
 | `tight` | `gpt-6.2-sol --effort high` | `gpt-6.2-sol --effort high` | `gpt-6.2-sol --effort high` | `gpt-6.2-sol --effort low` |
 | `critical` | `gpt-6.2-sol --effort high` | `gpt-6.2-sol --effort high` | `gpt-6.2-sol --effort high` | `gpt-6.2-sol --effort low` |
 
