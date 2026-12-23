@@ -190,7 +190,7 @@ export function serve({ port = null, open = false } = {}) {
         // A finished or archived session is read-only; its report actions (below) still work.
         if (m === 'POST' && what !== 'action') db.assertEditable(sid);
         if (!what && m === 'GET') return send(200, sessionSummary(sid));
-        if (what === 'plan' && m === 'GET') return send(200, plan.planView(sid));
+        if (what === 'plan' && m === 'GET') { plan.fillAuthors(sid); return send(200, plan.planView(sid)); }
         if (what === 'labels' && m === 'GET') return send(200, plan.labelPlan(sid));
         if (what === 'events' && m === 'GET') {
           const after = Number(url.searchParams.get('after') || 0);

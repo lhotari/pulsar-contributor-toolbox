@@ -493,14 +493,15 @@ function upsertCommit(sid, ctx, c, order, m, round, extraStats = {}) {
   // The PR says it is not to be cherry-picked: that wins over a release label (a listed PR or the user's include still wins).
   if ((m.labels || []).includes(SKIP_LABEL)) cls.excluded = `labelled ${SKIP_LABEL}`;
   const stats = g.commitFiles(repo, c.sha);
-  db.run(`INSERT INTO items (session_id, pr, sha, master_order, title, merged_at, kind, excluded, labels, stats, round)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?)
+  db.run(`INSERT INTO items (session_id, pr, sha, master_order, title, merged_at, kind, excluded, labels, stats, round, author)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
           ON CONFLICT (session_id, pr) DO UPDATE SET sha = excluded.sha, master_order = excluded.master_order,
+            author = COALESCE(excluded.author, items.author),
             title = excluded.title, labels = excluded.labels, merged_at = excluded.merged_at, kind = excluded.kind,
             stats = json_patch(items.stats, excluded.stats),
             excluded = CASE json_extract(items.stats, '$.include') WHEN 1 THEN NULL WHEN 0 THEN 'manual exclude' ELSE excluded.excluded END`,
     sid, c.pr, c.sha, order, c.title, m.mergedAt || c.date, cls.kind, extraStats.include === 1 ? null : cls.excluded, db.S(m.labels),
-    db.S({ comp: cls.comp, files: stats.files.length, main: stats.main.length, add: stats.add, del: stats.del, releaseLabels: labelled, ...extraStats }), round);
+    db.S({ comp: cls.comp, files: stats.files.length, main: stats.main.length, add: stats.add, del: stats.del, releaseLabels: labelled, ...extraStats }), round, m.author || null);
   let dry = 0;
   for (const b of branches) {
     let on = onBranch[b].prs.has(c.pr) || onBranch[b].shas.has(c.sha) ? 1 : 0;
@@ -1021,6 +1022,17 @@ export function applyRecommendations(sid, { branch = null, all = false } = {}) {
   ...[sid, ...(branch ? [branch] : [])]);
   db.event(sid, `Recommendations applied to ${r.changes} PR/branch decisions${all ? ' (including your own)' : ''}`);
   return { changed: r.changes };
+}
+
+const authorFill = new Set();
+/** Fill in the authors of a session's PRs discovered before they were recorded: once per session and server, in the background. */
+export function fillAuthors(sid) {
+  if (authorFill.has(sid)) return;
+  authorFill.add(sid);
+  const prs = db.all('SELECT pr FROM items WHERE session_id = ? AND author IS NULL', sid).map((r) => r.pr);
+  if (!prs.length) return;
+  gh.prAuthors(prs).then((a) => { for (const [pr, login] of Object.entries(a)) db.run('UPDATE items SET author = ? WHERE session_id = ? AND pr = ? AND author IS NULL', login, sid, Number(pr)); })
+    .catch(() => authorFill.delete(sid));
 }
 
 /** The full plan as plain objects, for the UI and the report. */

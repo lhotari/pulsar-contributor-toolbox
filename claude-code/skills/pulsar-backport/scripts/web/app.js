@@ -613,7 +613,7 @@ function liveDeps(it) {
 }
 function visible(it, lanes) {
   const f = S.filter; const ts = lanes.map((l) => it.targets[l.branch]).filter(Boolean);
-  if (f.q) { const q = f.q.toLowerCase(); if (!(`#${it.pr} ${it.title}`.toLowerCase().includes(q) || (it.assessment?.impact || '').toLowerCase().includes(q))) return false; }
+  if (f.q) { const q = f.q.toLowerCase(); if (!(`#${it.pr} ${it.title} @${it.author || ''}`.toLowerCase().includes(q) || (it.assessment?.impact || '').toLowerCase().includes(q))) return false; }
   if (f.kind !== 'all' && it.kind !== f.kind) return false;
   if (f.show === 'actionable' && (it.excluded || ts.every((t) => t.on_branch))) return false;
   if (f.show === 'excluded' && !it.excluded) return false;
@@ -671,6 +671,7 @@ function planRow(it, lanes, mode, inGroup) {
     if (S.open.has(it.pr)) { if (!leaveDrafts(draftsWhere((d) => d.scope === 'plan' && d.pr === it.pr), `Closing #${it.pr}`)) return; S.open.delete(it.pr); } else S.open.add(it.pr);
     renderPlan(); } },
     h('td', { class: 'title' }, prLink(it.pr), ' ', it.round === S.summary.config.round && S.summary.config.round > 1 ? chip('new', 'new') : null, ' ', strip(it.title),
+      it.author ? h('span', { class: 'author small muted', title: `Author: ${it.author}` }, ' @', it.author) : null,
       it.kind === 'flaky' ? h('span', {}, ' ', chip('flaky', '')) : null,
       it.stats?.pulledIn?.length ? h('span', { title: `Merged before the plan's first PR; added because ${it.stats.pulledIn.map((x) => `#${x}`).join(', ')} depend(s) on it` }, ' ', chip(`dependency of ${it.stats.pulledIn.map((x) => `#${x}`).join(', ')}`, 'maybe')) : null,
       it.stats?.labelledIn?.length ? h('span', { title: `Merged before the plan's first PR; added because it is labelled ${it.stats.labelledIn.join(', ')}` }, ' ', chip(`labelled ${it.stats.labelledIn.map((x) => x.replace('release/', '')).join(', ')}`, 'maybe'))

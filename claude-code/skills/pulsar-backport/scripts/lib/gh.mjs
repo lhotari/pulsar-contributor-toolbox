@@ -149,3 +149,17 @@ export function runJobs(runId, repo = REPO) {
     });
   });
 }
+
+/** PR author logins ({pr: login}), 80 per GraphQL request, without blocking the caller (read only). */
+export async function prAuthors(prs, repo = REPO) {
+  const [owner, name] = repo.split('/');
+  const out = {};
+  for (let i = 0; i < prs.length; i += 80) {
+    const q = `query{repository(owner:"${owner}",name:"${name}"){${prs.slice(i, i + 80).map((p) => `p${p}:pullRequest(number:${p}){number author{login}}`).join(' ')}}}`;
+    const stdout = await new Promise((resolve) => execFile('gh', ['api', 'graphql', '-f', `query=${q}`], { encoding: 'utf8', maxBuffer: 1 << 26, timeout: 60_000 },
+      (err, so) => resolve(err ? null : so)));
+    if (!stdout) continue;
+    for (const v of Object.values(JSON.parse(stdout)?.data?.repository || {})) if (v?.author?.login) out[v.number] = v.author.login;
+  }
+  return out;
+}

@@ -189,6 +189,7 @@ function migrate(d) {
   if (!icols.has('reviewed_at')) d.exec('ALTER TABLE items ADD COLUMN reviewed_at TEXT');
   if (!icols.has('comment')) d.exec('ALTER TABLE items ADD COLUMN comment TEXT');
   if (!icols.has('comment_state')) d.exec('ALTER TABLE items ADD COLUMN comment_state TEXT');
+  if (!icols.has('author')) d.exec('ALTER TABLE items ADD COLUMN author TEXT'); // the PR author's login
   if (!cols.has('equiv')) d.exec('ALTER TABLE targets ADD COLUMN equiv TEXT');
   if (!cols.has('decision_source')) d.exec("ALTER TABLE targets ADD COLUMN decision_source TEXT NOT NULL DEFAULT 'none'");
 }
